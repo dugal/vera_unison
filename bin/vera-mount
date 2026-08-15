@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# v2.0.0 compatibility shim: the vera-mount name is preserved for one
+# release cycle; removal is a v3.0.0 question. Execs the sibling dispatcher.
+exec "$(dirname "$0")/vera" mount "$@"

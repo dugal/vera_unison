@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+#
+# unmount_veracrypt.sh
+#
+# Purpose:
+#   Unmounts VeraCrypt containers and optionally ejects the SSD, if no containers remain.
+#
+
+usage() {
+  echo "Usage: ${VERA_PROG:-$0} [-i] [-n] [-D|-E] [-h] [SSD_NAME]"
+  echo "  -i   Interactive (prompt before unmounting each container)"
+  echo "  -n   No eject"
+  echo "  -D   Debug level 1 (print+run)"
+  echo "  -E   Debug level 2 (print+skip)"
+  echo "  -h   Show this help and exit"
+  echo "  [SSD_NAME]  Name of SSD at /Volumes/<SSD_NAME>. If omitted, uses"
+  echo "              \$HOME as base directory (localhost mode, no ejection)."
+  echo "Examples:"
+  echo "  ${VERA_PROG:-$0} mySSD    # unmount containers under /Volumes/mySSD, then eject"
+  echo "  ${VERA_PROG:-$0}          # unmount containers under \$HOME, no ejection"
+}
+
+# Function to source a sibling library, resolved relative to this script.
+source_library() {
+    local libname="$1"
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local libpath="$script_dir/../lib/$libname"
+
+    if [[ -f "$libpath" ]]; then
+        source "$libpath"
+    else
+        echo "Error: Library '$libname' not found at $libpath" >&2
+        return 1
+    fi
+}
+
+# Source libaries here
+source_library "common.sh" || exit 1
+
+VERSION="v2.1.0"
+
+INTERACTIVE=false
+NOEJECT=false
+DEBUG_LEVEL=0
+
+[[ "${1:-}" == "--version" ]] && { echo "$VERSION"; exit 0; }
+[[ "${1:-}" == "--help" ]] && { usage; exit 0; }
+while getopts "hinDE" opt; do
+  case $opt in
+    h) usage; exit 0 ;;
+    i) INTERACTIVE=true ;;
+    n) NOEJECT=true ;;
+    D) DEBUG_LEVEL=1 ;;
+    E) DEBUG_LEVEL=2 ;;
+    *) usage >&2; exit 1 ;;
+  esac
+done
+shift $((OPTIND - 1))
+
+# localhost mode is the default when SSD_NAME is omitted. LOCALHOST
+# stays as the internal marker driving the eject-skip branches below.
+SSD_NAME="${1:-}"
+if [ -z "$SSD_NAME" ]; then
+  info_msg "No SSD name given; using \$HOME as base directory, skipping SSD ejection."
+  LOCALHOST=true
+  BASE_DIR="$HOME"
+else
+  LOCALHOST=false
+  BASE_DIR="/Volumes/$SSD_NAME"
+
+  if [ ! -d "$BASE_DIR" ]; then
+    error_msg "SSD '$SSD_NAME' not mounted at '$BASE_DIR'."
+    exit 1
+  fi
+fi
+
+info_msg "Unmounting VeraCrypt containers from '$BASE_DIR'..."
+
+MOUNTED_VOLUMES=$(veracrypt --text --list 2>/dev/null | grep "$BASE_DIR" | awk '{print $2}')
+
+if [ -z "$MOUNTED_VOLUMES" ]; then
+  info_msg "No VeraCrypt containers currently mounted from '$BASE_DIR'."
+  # Possibly still eject if not -l or -n
+  if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
+    info_msg "Ejecting SSD '$SSD_NAME'..."
+    run_cmd_with_optional_sudo false "diskutil eject \"$BASE_DIR\""
+  fi
+  exit 0
+else
+  info_msg "Found the following mounted containers:"
+  echo "$MOUNTED_VOLUMES"
+  echo
+fi
+
+ALL_UNMOUNTED=true
+
+for mount_point in $MOUNTED_VOLUMES; do
+  if [ "$INTERACTIVE" = true ]; then
+    read -p "Unmount container at '$mount_point'? (y/n) " response
+    if [[ ! "$response" =~ ^[Yy]$ ]]; then
+      info_msg "Skipping '$mount_point'."
+      ALL_UNMOUNTED=false
+      continue
+    fi
+  fi
+
+  info_msg "Unmounting container at '$mount_point'..."
+  run_cmd_with_optional_sudo true "veracrypt --text --dismount \"$mount_point\""
+  if [ $? -ne 0 ]; then
+    error_msg "Failed to unmount '$mount_point'."
+    ALL_UNMOUNTED=false
+  fi
+  echo
+done
+
+# Eject if appropriate
+if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
+  if [ "$ALL_UNMOUNTED" = true ]; then
+    info_msg "Ejecting SSD '$SSD_NAME'..."
+    run_cmd_with_optional_sudo false "diskutil eject \"$BASE_DIR\""
+  else
+    error_msg "One or more containers remain. Skipping SSD ejection."
+    exit 1
+  fi
+else
+  if [ "$LOCALHOST" = true ]; then
+    info_msg "Localhost mode: skipping SSD ejection."
+  elif [ "$NOEJECT" = true ]; then
+    info_msg "No-eject option specified."
+  fi
+fi
+
+info_msg "Done."
+

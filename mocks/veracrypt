@@ -1,0 +1,38 @@
+#!/bin/bash
+# Mock veracrypt for test/test_create.sh.
+#
+# create_veracrypt.sh calls veracrypt with `--text --create <path> --size ...`.
+# Touch the path so the downstream "container file exists" assertion passes.
+# --mount and --dismount are no-ops.
+
+mode=""
+for arg in "$@"; do
+  case "$arg" in
+    --create|--mount|--dismount) mode="$arg"; break ;;
+  esac
+done
+
+case "$mode" in
+  --create)
+    # Path is the first non-flag argument after --create.
+    seen_create=0
+    for arg in "$@"; do
+      if [ "$seen_create" = 1 ] && [ "${arg#-}" = "$arg" ]; then
+        : > "$arg"
+        break
+      fi
+      [ "$arg" = "--create" ] && seen_create=1
+    done
+    echo "[MOCK] veracrypt --create $*"
+    ;;
+  --mount)
+    echo "[MOCK] veracrypt --mount $*"
+    ;;
+  --dismount)
+    echo "[MOCK] veracrypt --dismount $*"
+    ;;
+  *)
+    echo "[MOCK] veracrypt unhandled: $*" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,4 @@
+#!/bin/bash
+# Mock sudo: skip privilege escalation, exec the remaining command as the
+# current user. Used by test/test_create.sh so the test can run non-interactively.
+exec "$@"

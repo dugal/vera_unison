@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""
+inline-lib — inline a bash library into a script
+
+Usage: inline-lib <script> <lib>
+
+Strips the shebang, header comments, and source_library() bootstrap function
+from <lib>, then replaces the source_library() definition block and
+source_library() call in <script> with the extracted content.
+Output is written to stdout.
+
+Examples:
+  inline-lib bin/sync_volumes.sh lib/common.sh
+  inline-lib bin/sync_volumes.sh lib/common.sh | bash -n
+"""
+
+import re
+import sys
+
+
+def extract_lib_body(lines):
+    """Return lines from lib after stripping shebang, header, and source_library() function."""
+    in_func = False
+    brace_depth = 0
+    end_idx = 0
+
+    for i, line in enumerate(lines):
+        stripped = line.strip()
+        if not in_func and re.match(r'^source_library\s*\(\s*\)', stripped):
+            in_func = True
+        if in_func:
+            brace_depth += line.count('{') - line.count('}')
+            if brace_depth <= 0:
+                end_idx = i
+                break
+
+    rest = lines[end_idx + 1:]
+    while rest and rest[0].strip() == '':
+        rest = rest[1:]
+    return rest
+
+
+def find_replacement_range(lines):
+    """Return (start, end) line indices of the block to replace in the script.
+
+    The block spans from the comment preceding source_library() (if any) through
+    the source_library "common.sh" call line.
+    """
+    i = 0
+    while i < len(lines):
+        if re.match(r'\s*source_library\s*\(\s*\)\s*\{', lines[i]):
+            # Include preceding comment if present
+            start = i
+            j = i - 1
+            while j >= 0 and lines[j].strip() == '':
+                j -= 1
+            if j >= 0 and lines[j].strip().startswith('#'):
+                start = j
+
+            # Find closing brace of function
+            brace_depth = 0
+            while i < len(lines):
+                brace_depth += lines[i].count('{') - lines[i].count('}')
+                i += 1
+                if brace_depth <= 0:
+                    break
+
+            # Scan forward for source_library "common.sh" call
+            while i < len(lines):
+                if re.match(r'\s*source_library\s+["\']common\.sh["\']', lines[i]):
+                    return start, i
+                i += 1
+
+            break
+        i += 1
+
+    return None, None
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ('-h', '--help'):
+        print(__doc__.strip())
+        sys.exit(0)
+
+    if len(args) != 2:
+        print(f"Error: expected 2 arguments, got {len(args)}", file=sys.stderr)
+        print("Usage: inline-lib <script> <lib>", file=sys.stderr)
+        sys.exit(1)
+
+    script_path, lib_path = args
+
+    with open(script_path) as f:
+        script_lines = f.readlines()
+    with open(lib_path) as f:
+        lib_lines = f.readlines()
+
+    lib_body = extract_lib_body(lib_lines)
+
+    start, end = find_replacement_range(script_lines)
+    if start is None:
+        print(f"Error: could not find source_library block in {script_path}", file=sys.stderr)
+        sys.exit(1)
+
+    result = script_lines[:start] + lib_body + script_lines[end + 1:]
+    sys.stdout.write(''.join(result))
+
+
+if __name__ == '__main__':
+    main()

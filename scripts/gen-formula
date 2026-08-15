@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""
+gen-formula — generate a Homebrew formula for vera-unison
+
+Usage: gen-formula <tarball> [--url URL]
+
+--url sets the formula's url field verbatim (gitea/github publish backends).
+When omitted, the url is file://<absolute-path> for local-tap dev iteration.
+
+Accepts the versioned tarball path, computes its sha256, and writes a
+vera-unison.rb Homebrew formula to stdout.
+
+Examples:
+  gen-formula dist/vera-unison-v1.0.tar.gz
+  gen-formula dist/vera-unison-v1.0.tar.gz > dist/vera-unison.rb
+"""
+
+import hashlib
+import os
+import sys
+
+FORMULA_TEMPLATE = """\
+# frozen_string_literal: true
+
+class VeraUnison < Formula
+  desc "VeraCrypt container create, mount, sync, and unmount scripts"
+  homepage "https://github.com/dugal/homebrew-tap"
+  url "{url}"
+  sha256 "{sha256}"
+  license "MIT"
+
+  depends_on "unison"
+  # veracrypt is a cask: brew install --cask veracrypt
+
+  def install
+    # `vera` dispatcher + vera-* compatibility shims on PATH;
+    # the six inlined implementation scripts live in libexec/ and are exec'd
+    # by the dispatcher (bin/../libexec resolution).
+    bin.install "vera"
+    bin.install Dir["vera-*"]
+    libexec.install Dir["libexec/*"]
+    doc.install "CHANGELOG.md"
+  end
+
+  test do
+    system "#{{bin}}/vera", "--version"
+    system "#{{bin}}/vera-create", "--version"
+    system "#{{bin}}/vera-selftest", "--version"
+  end
+end
+"""
+
+
+def sha256_of_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        sys.exit(0)
+
+    url_override = None
+    positional = []
+    i = 0
+    while i < len(args):
+        if args[i] == "--url":
+            if i + 1 >= len(args):
+                print("Error: --url requires a URL argument", file=sys.stderr)
+                sys.exit(1)
+            url_override = args[i + 1]
+            i += 2
+        else:
+            positional.append(args[i])
+            i += 1
+
+    if len(positional) != 1:
+        print(f"Error: expected 1 argument, got {len(positional)}", file=sys.stderr)
+        print("Usage: gen-formula <tarball> [--url URL]", file=sys.stderr)
+        sys.exit(1)
+
+    tarball = positional[0]
+    if not os.path.isfile(tarball):
+        print(f"Error: file not found: {tarball}", file=sys.stderr)
+        sys.exit(1)
+
+    if url_override is not None:
+        url = url_override
+    else:
+        if os.path.isabs(tarball):
+            abs_path = tarball
+        else:
+            logical_cwd = os.environ.get("PWD", os.getcwd())
+            abs_path = os.path.join(logical_cwd, tarball)
+        url = f"file://{abs_path}"
+    digest = sha256_of_file(tarball)
+
+    print(FORMULA_TEMPLATE.format(url=url, sha256=digest), end="")
+
+
+if __name__ == "__main__":
+    main()

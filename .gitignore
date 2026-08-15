@@ -1,0 +1,8 @@
+dist/
+test_env.sh
+.DS_Store
+.worktrees/
+# coverage-model run envelope (build-time debris). Leading slash anchors this
+# to the repo root so it ignores the top-level coverage/ output dir WITHOUT
+# also matching the committed docs/coverage/ snapshots.
+/coverage/

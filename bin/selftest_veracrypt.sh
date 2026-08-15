@@ -1,0 +1,477 @@
+#!/usr/bin/env bash
+#
+# selftest_veracrypt.sh  (installed as: vera-selftest)
+#
+# Post-install end-to-end functional smoke for vera_unison. Two tiers:
+#
+#   Default (`vera selftest`) -- the SYNC smoke. Proves that an install actually
+#   WORKS -- not just that the entrypoints start -- by driving the real vera-sync
+#   through a LIVE unison run and asserting that the seeded vera-sync.prf ignore
+#   patterns (.DS_Store, ._*, .worktrees, ...) are honoured by unison,
+#   while real content transfers. veracrypt is MOCKED (zero containers), no sudo,
+#   fully unattended -- this is the `.publish.yaml` verify.smoke that stays green
+#   in a clean `brew install` container.
+#
+#   `--full` -- the WHOLE-PIPELINE smoke. Drives a REAL
+#   create -> mount -> sync -> unmount cycle over a throwaway ~10MB VeraCrypt
+#   container in an isolated temp HOME (password via `vera create/mount --stdin`).
+#   Requires veracrypt + macFUSE + non-interactive sudo; when any is absent it
+#   SKIPs cleanly (exit 0) so the clean-container release gate and CI stay green.
+#
+# Modeled on issue-mgmt's `issue admin selftest` and release-mgmt-selftest.
+#
+# Isolation guarantee (the load-bearing safety property): the ONLY sync source
+# is synthetic throwaway data, never the operator's real dataset.
+#   - Runs entirely inside a `mktemp -d` scratch, removed on exit (--keep
+#     retains it).
+#   - HOME is pinned to a temp dir, and `dscl` is mocked so vera-sync's
+#     canonical_home_local() resolves to that temp HOME -- the real user record
+#     (and thus the real home) is never consulted.
+#   - `veracrypt --text --list` is mocked to discover ZERO containers, so no
+#     real mounted container can become a sync source.
+#   - The only thing synced is a synthetic `-d smoketest` directory created
+#     under the temp HOME.
+#   - The destination is a THROWAWAY hdiutil disk image mounted under a unique
+#     volume name, detached and deleted on exit. The operator's real SSDs,
+#     ~/.unison, and home directory are never read or written.
+#   - No network (SSD mode makes no SSH calls); no sudo (hdiutil attach/detach
+#     and the -d mkdir need none).
+#
+# Idempotent: each run starts from a fresh scratch dir and a uniquely-named
+# volume, so re-runs and crashed prior runs do not collide.
+#
+# Requires `unison` and `hdiutil` (macOS) on PATH; fails by name if absent.
+#
+# Exit status: 0 all checks passed; 1 a named check failed; 2 usage error.
+
+set -u
+
+# Function to source a sibling library, resolved relative to this script.
+source_library() {
+    local libname="$1"
+    local script_dir
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    local libpath="$script_dir/../lib/$libname"
+
+    if [[ -f "$libpath" ]]; then
+        source "$libpath"
+    else
+        echo "Error: Library '$libname' not found at $libpath" >&2
+        return 1
+    fi
+}
+
+# Source libraries here
+source_library "common.sh" || exit 1
+
+VERSION="v2.1.0"
+
+usage() {
+  cat <<EOF
+Usage: ${VERA_PROG:-$0} [--full] [--keep] [-h|--help] [--version]
+
+Post-install end-to-end smoke for vera_unison, in two tiers:
+
+Default (sync smoke): drives the real vera-sync against a throwaway disk image
+with a synthetic dataset, fully isolated from the operator's real home, SSDs,
+and ~/.unison. Verifies that the seeded vera-sync.prf ignore patterns are
+honoured by a live unison run. veracrypt is mocked; no sudo; unattended.
+
+--full (whole-pipeline smoke): drives a REAL vera create -> mount -> sync ->
+unmount cycle over a throwaway ~10MB VeraCrypt container in an isolated temp
+HOME. Requires veracrypt + macFUSE + non-interactive sudo (run 'sudo -v' first
+to cache credentials); SKIPs cleanly (exit 0) when any is unavailable.
+
+Options:
+  --full       Run the real create/mount/sync/unmount pipeline instead of the
+               mocked sync smoke. SKIPs (exit 0) when veracrypt/macFUSE/sudo
+               are unavailable.
+  --keep       Retain the scratch dir and leave the volume attached (for
+               inspection). Default removes both on exit.
+  -h --help    Print this message and exit 0.
+  --version    Print the version and exit 0.
+
+Exit status: 0 pass (or --full skipped); 1 a named check failed; 2 usage error.
+EOF
+}
+
+KEEP=false
+FULL=false
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --full) FULL=true; shift ;;
+    --keep) KEEP=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --version) echo "$VERSION"; exit 0 ;;
+    *) usage; exit 2 ;;
+  esac
+done
+
+# --- Resolve the vera-sync under test ---------------------------------------
+# Prefer an explicit override, then a co-installed sibling (brew layout), then
+# the source-tree script (dev), then PATH.
+SELF_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ============================================================================
+# --full whole-pipeline smoke. Real create -> mount -> sync -> unmount
+# over a throwaway ~10MB VeraCrypt container in an isolated temp HOME. SKIPs
+# (exit 0) when veracrypt/macFUSE/non-interactive-sudo are unavailable so the
+# clean-container release gate and CI stay green.
+# ============================================================================
+
+# Resolve the `vera` dispatcher: explicit override, dev-tree sibling, installed
+# libexec->bin sibling, then PATH.
+resolve_vera() {
+  if [ -n "${VERA_BIN:-}" ]; then printf '%s\n' "$VERA_BIN"; return; fi
+  if [ -x "$SELF_DIR/vera" ]; then printf '%s\n' "$SELF_DIR/vera"; return; fi
+  if [ -x "$SELF_DIR/../bin/vera" ]; then printf '%s\n' "$SELF_DIR/../bin/vera"; return; fi
+  command -v vera 2>/dev/null && return
+  return 1
+}
+
+run_full_pipeline() {
+  # --- SKIP preconditions (exit 0 so gates stay green) ---------------------
+  local skip_reason=""
+  command -v veracrypt >/dev/null 2>&1 || skip_reason="veracrypt not on PATH"
+  if [ -z "$skip_reason" ] && [ ! -e /Library/Filesystems/macfuse.fs ]; then
+    skip_reason="macFUSE not installed (/Library/Filesystems/macfuse.fs absent)"
+  fi
+  if [ -z "$skip_reason" ] && ! command -v unison >/dev/null 2>&1; then
+    skip_reason="unison not on PATH"
+  fi
+  if [ -z "$skip_reason" ] && ! command -v hdiutil >/dev/null 2>&1; then
+    skip_reason="hdiutil not on PATH (macOS-only)"
+  fi
+  if [ -z "$skip_reason" ] && ! sudo -n true 2>/dev/null; then
+    skip_reason="sudo cannot run non-interactively (run 'sudo -v' first to cache credentials)"
+  fi
+  if [ -n "$skip_reason" ]; then
+    echo "SKIP: vera selftest --full ($skip_reason)."
+    echo "      The real create/mount/sync/unmount cycle needs veracrypt + macFUSE"
+    echo "      + non-interactive sudo. Default 'vera selftest' still covers the"
+    echo "      live-unison sync smoke without them."
+    return 0
+  fi
+
+  local VERA
+  VERA="$(resolve_vera)" || { error_msg "vera dispatcher not found (dev sibling, installed layout, or PATH)."; return 1; }
+
+  # --- Scratch + isolation scaffolding -------------------------------------
+  # NOT local: the EXIT trap (full_cleanup) fires after this function returns,
+  # so the vars it reads (scratch dir, volume mount point, attached device)
+  # must outlive the function scope -- under `set -u` a local would be unbound
+  # by the time the trap runs.
+  FSCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/vera_selftest_full.XXXXXX")"
+  # Canonicalize: $TMPDIR often ends in '/' (double slash) and /var is a symlink
+  # to /private/var on macOS. veracrypt lists the mount point in its own
+  # realpath-canonical form (/private/var/..., single slash); create/mount/
+  # unmount and our assertions all compare against veracrypt's list by string,
+  # so our HOME must already be in that same canonical form or every path match
+  # misses (container never dismounts, unmount can't find it). `pwd -P` resolves
+  # the symlink and collapses the doubled slash. In production $HOME is already
+  # canonical, so this only matters for the temp-dir harness.
+  FSCRATCH="$(cd "$FSCRATCH" && pwd -P)"
+  FHOME="$FSCRATCH/home"
+  FBIN="$FSCRATCH/bin"
+  FUNISON="$FHOME/.unison"
+  FVOL="vera-selftest-full-$$"
+  FMOUNTPT="/Volumes/$FVOL"
+  FDEV=""
+  mkdir -p "$FHOME" "$FBIN" "$FUNISON"
+
+  # A throwaway password: kept in a shell variable only, forwarded to veracrypt
+  # via --stdin, never written to disk or a command line.
+  FPW="vera-selftest-$$-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+
+  # dscl mock: pin vera-sync's canonical_home_local() to the temp HOME so the
+  # real user record (and real home) is never a sync source. veracrypt is NOT
+  # mocked here -- the whole point of --full is the real tool.
+  cat > "$FBIN/dscl" <<MOCK
+#!/usr/bin/env bash
+case "\$*" in
+  *NFSHomeDirectory*) echo "NFSHomeDirectory: $FHOME" ;;
+  *) exit 0 ;;
+esac
+MOCK
+  chmod +x "$FBIN/dscl"
+
+  local FPATH="$FBIN:$PATH"
+
+  # The container's decrypted mount point (localhost mode uses HOME as base).
+  local INTERNAL="$FHOME/mount/smoke/smoke"   # <base>/mount/<name>/<name>
+  local SYMLINK="$FHOME/smoke"                # <base>/<name> -> INTERNAL
+  local CONTAINER_FILE="$FHOME/volume/smoke"
+
+  full_cleanup() {
+    if [ "$KEEP" = true ]; then
+      echo
+      echo "--keep: retained scratch at $FSCRATCH"
+      echo "        (if the container is still mounted, unmount with:"
+      echo "         sudo veracrypt --text --dismount \"$FHOME/mount/smoke\")"
+      return
+    fi
+    # Best-effort dismount of OUR container only (never a bare dismount-all,
+    # which would tear down the operator's real mounts).
+    if veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke"; then
+      sudo -n veracrypt --text --dismount "$FHOME/mount/smoke" >/dev/null 2>&1 || true
+    fi
+    if [ -n "$FDEV" ]; then
+      hdiutil detach "$FDEV" -force >/dev/null 2>&1 || \
+        hdiutil detach "$FMOUNTPT" -force >/dev/null 2>&1 || true
+    elif [ -d "$FMOUNTPT" ]; then
+      hdiutil detach "$FMOUNTPT" -force >/dev/null 2>&1 || true
+    fi
+    rm -rf "$FSCRATCH"
+  }
+  trap full_cleanup EXIT
+
+  local fails=0
+  fcheck() {  # cond-desc: prints PASS/FAIL, bumps fails
+    if [ "$1" = "0" ]; then echo "PASS: $2"; else echo "FAIL: $2"; fails=$((fails+1)); fi
+  }
+
+  echo "vera selftest --full: driving real create -> mount -> sync -> unmount"
+  echo "  scratch HOME: $FHOME"
+  echo "  container:    smoke (10M)"
+  echo
+
+  # --- Stage 1: create -----------------------------------------------------
+  echo "== Stage 1: vera create -s 10M --stdin smoke =="
+  printf '%s\n' "$FPW" | HOME="$FHOME" PATH="$FPATH" "$VERA" create -s 10M --stdin smoke
+  local rc=$?
+  fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera create exited $rc (want 0)"
+  fcheck "$([ -f "$CONTAINER_FILE" ] && echo 0 || echo 1)" "container file present at \$HOME/volume/smoke"
+  if [ "$fails" -ne 0 ]; then echo; echo "vera selftest --full: create stage failed; aborting."; return 1; fi
+  echo
+
+  # --- Stage 2: mount (localhost) ------------------------------------------
+  echo "== Stage 2: vera mount --stdin (localhost) =="
+  printf '%s\n' "$FPW" | HOME="$FHOME" PATH="$FPATH" "$VERA" mount --stdin
+  rc=$?
+  fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera mount exited $rc (want 0)"
+  fcheck "$([ -L "$SYMLINK" ] && echo 0 || echo 1)" "\$HOME/smoke is a symlink (mount layout)"
+  fcheck "$([ -d "$INTERNAL" ] && echo 0 || echo 1)" "symlink resolves to decrypted internal dir"
+  fcheck "$(veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke" && echo 0 || echo 1)" \
+         "container listed as mounted at \$HOME/mount/smoke"
+  if [ ! -d "$INTERNAL" ]; then echo; echo "vera selftest --full: mount stage failed; aborting."; return 1; fi
+  echo
+
+  # --- Stage 3: sync synthetic data out of the real container --------------
+  echo "== Stage 3: vera sync (live unison, real container) =="
+  # Seed synthetic content INTO the decrypted container, including paths the
+  # seeded vera-sync.prf must ignore. Writing here also proves the container is
+  # a real, user-writable filesystem.
+  mkdir -p "$INTERNAL/nested" "$INTERNAL/.worktrees" "$INTERNAL/.svn"
+  printf 'vera-selftest payload\n' > "$INTERNAL/keep.txt"
+  printf 'nested payload\n'        > "$INTERNAL/nested/keep2.txt"
+  printf 'per-machine junk\n'      > "$INTERNAL/.worktrees/junk.txt"
+  printf '\0\0\0'                  > "$INTERNAL/.DS_Store"
+  printf 'resource fork\n'         > "$INTERNAL/._hidden"
+  printf 'unison log line\n'       > "$INTERNAL/unison.log"
+  printf 'svn meta\n'              > "$INTERNAL/.svn/entries"
+
+  # Throwaway disk image as the "SSD" sync destination.
+  local FDMG="$FSCRATCH/ssd.dmg"
+  if ! hdiutil create -size 50m -fs APFS -volname "$FVOL" -quiet "$FDMG"; then
+    fcheck 1 "hdiutil create throwaway SSD image"
+    echo; echo "vera selftest --full: could not provision sync destination; aborting."; return 1
+  fi
+  local ATTACH_OUT
+  ATTACH_OUT="$(hdiutil attach -nobrowse "$FDMG" 2>&1)" || {
+    fcheck 1 "hdiutil attach throwaway SSD image"; echo "$ATTACH_OUT" >&2
+    echo; echo "vera selftest --full: could not attach sync destination; aborting."; return 1; }
+  FDEV="$(printf '%s\n' "$ATTACH_OUT" | awk 'NR==1{print $1}')"
+
+  # Sync the mounted container's contents ($HOME/smoke) to the SSD via -d
+  # (an additional dir, exempt from the VC symlink check). `yes` answers
+  # unison's first-run confirmations without changing vera-sync's own flags.
+  local sync_out
+  sync_out="$(yes | HOME="$FHOME" PATH="$FPATH" UNISON="$FUNISON" \
+    "$VERA" sync -d smoke "$FVOL" 2>&1)"
+  rc=$?
+  fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera sync exited $rc (want 0)"
+
+  local DEST="$FMOUNTPT/smoke"
+  fcheck "$([ -f "$DEST/keep.txt" ] && echo 0 || echo 1)" "transferred keep.txt"
+  fcheck "$([ -f "$DEST/nested/keep2.txt" ] && echo 0 || echo 1)" "transferred nested/keep2.txt"
+  if [ -f "$DEST/keep.txt" ] && [ "$(cat "$DEST/keep.txt")" = "vera-selftest payload" ]; then
+    fcheck 0 "keep.txt payload matches"
+  else
+    fcheck 1 "keep.txt payload matches"
+  fi
+  fcheck "$([ ! -e "$DEST/.worktrees" ] && echo 0 || echo 1)" "ignored .worktrees/"
+  fcheck "$([ ! -e "$DEST/.DS_Store" ] && echo 0 || echo 1)" "ignored .DS_Store"
+  fcheck "$([ ! -e "$DEST/._hidden" ] && echo 0 || echo 1)" "ignored ._hidden (Name ._*)"
+  fcheck "$([ ! -e "$DEST/unison.log" ] && echo 0 || echo 1)" "ignored unison.log"
+  fcheck "$([ ! -e "$DEST/.svn" ] && echo 0 || echo 1)" "ignored .svn/"
+  if [ "$rc" -ne 0 ]; then echo "--- vera sync output ---"; echo "$sync_out"; echo "--- /vera sync output ---"; fi
+  echo
+
+  # --- Stage 4: unmount (localhost) ----------------------------------------
+  echo "== Stage 4: vera unmount (localhost) =="
+  HOME="$FHOME" PATH="$FPATH" "$VERA" unmount
+  rc=$?
+  fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera unmount exited $rc (want 0)"
+  fcheck "$(veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke" && echo 1 || echo 0)" \
+         "container no longer mounted after unmount"
+  fcheck "$([ -f "$CONTAINER_FILE" ] && echo 0 || echo 1)" "container file survives unmount"
+  echo
+
+  if [ "$fails" -eq 0 ]; then
+    echo "All vera selftest --full checks PASS (real create/mount/sync/unmount cycle)."
+    return 0
+  else
+    echo "vera selftest --full: $fails check(s) FAILED."
+    return 1
+  fi
+}
+
+if [ "$FULL" = true ]; then
+  run_full_pipeline
+  exit $?
+fi
+
+resolve_vera_sync() {
+  if [ -n "${VERA_SYNC_BIN:-}" ]; then printf '%s\n' "$VERA_SYNC_BIN"; return; fi
+  if [ -x "$SELF_DIR/vera-sync" ]; then printf '%s\n' "$SELF_DIR/vera-sync"; return; fi
+  if [ -f "$SELF_DIR/sync_volumes.sh" ]; then printf '%s\n' "$SELF_DIR/sync_volumes.sh"; return; fi
+  if command -v vera-sync >/dev/null 2>&1; then command -v vera-sync; return; fi
+  return 1
+}
+VERA_SYNC="$(resolve_vera_sync)" || {
+  error_msg "vera-sync not found (looked for co-installed sibling, source tree, and PATH)."
+  exit 1
+}
+
+# --- Prerequisites ----------------------------------------------------------
+command -v unison >/dev/null 2>&1 || { error_msg "unison not found on PATH (required for the live sync)."; exit 1; }
+command -v hdiutil >/dev/null 2>&1 || { error_msg "hdiutil not found on PATH (macOS-only self-test)."; exit 1; }
+
+# --- Scratch + isolation scaffolding ----------------------------------------
+SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/vera_selftest.XXXXXX")"
+TEST_HOME="$SCRATCH/home"
+TEST_BIN="$SCRATCH/bin"
+UNISON_DIR="$TEST_HOME/.unison"
+DMG="$SCRATCH/ssd.dmg"
+VOL="vera-selftest-$$"
+MOUNT_POINT="/Volumes/$VOL"
+DEV=""
+
+cleanup() {
+  if [ "$KEEP" = true ]; then
+    echo
+    echo "--keep: retained scratch at $SCRATCH"
+    echo "        volume still attached at $MOUNT_POINT"
+    return
+  fi
+  if [ -n "$DEV" ]; then
+    hdiutil detach "$DEV" -force >/dev/null 2>&1 || \
+      hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+  elif [ -d "$MOUNT_POINT" ]; then
+    hdiutil detach "$MOUNT_POINT" -force >/dev/null 2>&1 || true
+  fi
+  rm -rf "$SCRATCH"
+}
+trap cleanup EXIT
+
+mkdir -p "$TEST_HOME" "$TEST_BIN" "$UNISON_DIR"
+
+# Mock dscl: pin canonical_home_local() to the temp HOME so the real user
+# record (and the real home dir) is never a sync source.
+cat > "$TEST_BIN/dscl" <<MOCK
+#!/usr/bin/env bash
+case "\$*" in
+  *NFSHomeDirectory*) echo "NFSHomeDirectory: $TEST_HOME" ;;
+  *) exit 0 ;;
+esac
+MOCK
+chmod +x "$TEST_BIN/dscl"
+
+# Mock veracrypt: discover ZERO containers so no real mounted container can
+# become a sync source. Emits nothing for `--text --list`.
+cat > "$TEST_BIN/veracrypt" <<'MOCK'
+#!/usr/bin/env bash
+exit 0
+MOCK
+chmod +x "$TEST_BIN/veracrypt"
+
+# --- Synthetic dataset (the ONLY sync source) -------------------------------
+SRC="$TEST_HOME/smoketest"
+mkdir -p "$SRC/nested" "$SRC/.worktrees" "$SRC/.svn"
+printf 'vera-selftest payload\n' > "$SRC/keep.txt"
+printf 'nested payload\n'        > "$SRC/nested/keep2.txt"
+printf 'per-machine junk\n'      > "$SRC/.worktrees/junk.txt"
+printf '\0\0\0'                  > "$SRC/.DS_Store"
+printf 'resource fork\n'         > "$SRC/._hidden"
+printf 'unison log line\n'       > "$SRC/unison.log"
+printf 'svn meta\n'              > "$SRC/.svn/entries"
+
+# --- Throwaway disk image as the "SSD" --------------------------------------
+if ! hdiutil create -size 50m -fs APFS -volname "$VOL" -quiet "$DMG"; then
+  error_msg "hdiutil create failed; cannot provision the throwaway SSD image."
+  exit 1
+fi
+ATTACH_OUT="$(hdiutil attach -nobrowse "$DMG" 2>&1)" || {
+  error_msg "hdiutil attach failed:"; echo "$ATTACH_OUT" >&2; exit 1;
+}
+DEV="$(printf '%s\n' "$ATTACH_OUT" | awk 'NR==1{print $1}')"
+if [ ! -d "$MOUNT_POINT" ]; then
+  error_msg "throwaway volume did not mount at expected path '$MOUNT_POINT'."
+  echo "$ATTACH_OUT" >&2
+  exit 1
+fi
+
+# --- Drive the real vera-sync (live unison) ---------------------------------
+# On a first sync unison emits a one-time "no archive files ... press return to
+# continue" notice and a final "proceed with propagating updates?" prompt. A
+# real user answers both interactively; feed `yes` so the unattended smoke
+# confirms them without altering vera-sync's own flags. `$?` after a pipeline
+# is the last stage (vera-sync), so sync_rc is vera-sync's exit code.
+echo "vera-selftest: driving '$VERA_SYNC' (SSD mode, live unison) ..."
+sync_out="$(yes | PATH="$TEST_BIN:$PATH" HOME="$TEST_HOME" UNISON="$UNISON_DIR" \
+  "$VERA_SYNC" -d smoketest "$VOL" 2>&1)"
+sync_rc=$?
+
+DEST="$MOUNT_POINT/smoketest"
+
+fails=0
+check_present() {  # path human-label
+  if [ -e "$1" ]; then echo "PASS: transferred  $2"; else echo "FAIL: missing      $2"; fails=$((fails+1)); fi
+}
+check_absent() {   # path human-label
+  if [ ! -e "$1" ]; then echo "PASS: ignored      $2"; else echo "FAIL: leaked        $2"; fails=$((fails+1)); fi
+}
+
+if [ "$sync_rc" -ne 0 ]; then
+  echo "FAIL: vera-sync exited $sync_rc (want 0)"
+  echo "--- vera-sync output ---"
+  echo "$sync_out"
+  echo "--- /vera-sync output ---"
+  fails=$((fails+1))
+fi
+
+# Real content must transfer.
+check_present "$DEST/keep.txt"          "keep.txt"
+check_present "$DEST/nested/keep2.txt"  "nested/keep2.txt"
+if [ -f "$DEST/keep.txt" ] && [ "$(cat "$DEST/keep.txt")" = "vera-selftest payload" ]; then
+  echo "PASS: content ok   keep.txt payload matches"
+else
+  echo "FAIL: content bad  keep.txt payload mismatch"; fails=$((fails+1))
+fi
+
+# Seeded-ignore paths must NOT transfer (the seeded-ignore property, verified live).
+check_absent "$DEST/.worktrees"  ".worktrees/ "
+check_absent "$DEST/.DS_Store"   ".DS_Store"
+check_absent "$DEST/._hidden"    "._hidden  (Name ._*)"
+check_absent "$DEST/unison.log"  "unison.log"
+check_absent "$DEST/.svn"        ".svn/"
+
+echo
+if [ "$fails" -eq 0 ]; then
+  echo "All vera-selftest checks PASS (live unison honoured the seeded ignores)."
+  exit 0
+else
+  echo "vera-selftest: $fails check(s) FAILED."
+  [ "$sync_rc" -eq 0 ] && { echo "--- vera-sync output ---"; echo "$sync_out"; }
+  exit 1
+fi

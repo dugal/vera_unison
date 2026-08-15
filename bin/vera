@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+#
+# vera
+#
+# Purpose:
+#   Top-level subcommand dispatcher for the vera-unison tools.
+#   Exec-form: each subcommand execs its per-subcommand implementation
+#   script; this dispatcher owns only the top-level --help/--version and
+#   the routing/unknown-subcommand error path. It does not source
+#   lib/common.sh.
+#
+# Layout resolution: in the source tree the implementation scripts sit
+# beside this file under their source names (create_veracrypt.sh, ...);
+# in the installed layout they are inlined into ../libexec/<subcommand>
+# relative to this file's symlink-resolved location (Homebrew links
+# opt/bin/vera into the Cellar).
+#
+
+VERSION="v2.1.0"
+
+usage() {
+  cat <<'EOF'
+Usage: vera <subcommand> [options...]
+
+Subcommands:
+  create     Create a new VeraCrypt container
+  mount      Mount VeraCrypt containers from a base directory
+  unmount    Unmount all VeraCrypt containers under a base directory
+  sync       Synchronize home dirs to an SSD or a remote host
+  diag       Read-only diagnostics for cache-vs-on-disk drift
+  selftest   Self-contained live-unison smoke test on a throwaway volume
+
+Run 'vera <subcommand> --help' for subcommand-specific usage.
+
+Options:
+  --version  Print the vera version and exit.
+  --help     Show this message and exit.
+EOF
+}
+
+# Resolve this script's real location, following symlinks (relative or
+# absolute) so the installed ../libexec layout is reachable through the
+# Homebrew opt/bin link.
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  link_target="$(readlink "$self")"
+  case "$link_target" in
+    /*) self="$link_target" ;;
+    *)  self="$(dirname "$self")/$link_target" ;;
+  esac
+done
+self_dir="$(cd "$(dirname "$self")" && pwd)"
+
+# Exec the implementation for a subcommand: source-tree script first,
+# then the installed libexec form. VERA_PROG lets the target's usage()
+# print the routed name ('vera mount') instead of its own path.
+dispatch() {
+  local sub="$1" src="$2"
+  shift 2
+  export VERA_PROG="vera $sub"
+  if [ -x "$self_dir/$src" ]; then
+    exec "$self_dir/$src" "$@"
+  elif [ -x "$self_dir/../libexec/$sub" ]; then
+    exec "$self_dir/../libexec/$sub" "$@"
+  fi
+  echo "Error: no implementation found for subcommand '$sub'" >&2
+  echo "(looked for '$self_dir/$src' and '$self_dir/../libexec/$sub')" >&2
+  exit 1
+}
+
+case "${1:-}" in
+  -h|--help|"") usage; exit 0 ;;
+  --version)    echo "$VERSION"; exit 0 ;;
+  create)   shift; dispatch create   create_veracrypt.sh   "$@" ;;
+  mount)    shift; dispatch mount    mount_veracrypt.sh    "$@" ;;
+  unmount)  shift; dispatch unmount  unmount_veracrypt.sh  "$@" ;;
+  sync)     shift; dispatch sync     sync_volumes.sh       "$@" ;;
+  diag)     shift; dispatch diag     vera_diag.sh          "$@" ;;
+  selftest) shift; dispatch selftest selftest_veracrypt.sh "$@" ;;
+  *)
+    echo "Error: unknown subcommand '$1'" >&2
+    usage >&2
+    exit 2
+    ;;
+esac

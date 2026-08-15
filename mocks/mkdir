@@ -1,0 +1,4 @@
+#!/bin/bash
+echo "[MOCK] mkdir called with args: $*"
+exit 0
+

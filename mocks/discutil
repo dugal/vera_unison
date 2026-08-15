@@ -1,0 +1,4 @@
+#!/bin/bash
+echo "[MOCK] Disk utility called with args: $*"
+exit 0
+
