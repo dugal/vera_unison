@@ -20,24 +20,53 @@ source_library() {
     fi
 }
 
+# Echo $1 as a single POSIX shell word, safe to embed in a command string that
+# another shell will parse -- notably the peer's login shell, which is what ssh
+# hands the joined command line to.
+#
+# The transform is the POSIX one: wrap in single quotes, and close/escape/reopen
+# around each embedded single quote (' -> '\''). Inside single quotes a POSIX
+# shell treats every other byte literally, including $ ` " \ * ? newline and
+# tab, so nothing in the quoted word can be reinterpreted.
+#
+# Deliberately NOT `printf %q`: %q emits bash-specific $'...' ANSI-C quoting for
+# control bytes, which assumes the consuming shell is bash. Single-quote
+# literalness is the one behavior every POSIX shell agrees on, and it is already
+# what every other remote command in this file relies on.
+#
+# Callers: check_vc_symlink_remote, vera_diag.sh list_archives_remote.
+shell_quote() {
+  local s="$1"
+  local esc="'\\''"
+  printf "'%s'" "${s//\'/$esc}"
+}
+
 # Functions for optional sudo execution with debug
+#
+# Takes the command as an argv list ("$@"), not as a string that a
+# shell re-parses. Callers pass each argument separately and do NOT pre-quote
+# paths; a container name or path containing a backtick, $(...), ${...}, a
+# quote, or a space reaches the command as one literal argument. The sudo
+# branch runs `sudo "$@"` rather than `sudo bash -c "$cmd"`, so nothing in a
+# path is interpreted by a root shell.
 run_cmd_with_optional_sudo() {
   local use_sudo="$1"
   shift
-  local cmd="$*"
 
-  # Print debug if needed
+  # Print debug if needed. Rendered with %q rather than joined, so argument
+  # boundaries stay visible and the line is unambiguous. No password passes
+  # through argv -- veracrypt reads it from stdin via --stdin.
   if [ "${DEBUG_LEVEL:-0}" -gt 0 ]; then
-    echo "[DEBUG] Would run: $cmd"
+    echo "[DEBUG] Would run: $(printf '%q ' "$@")"
   fi
 
   # If debug level < 2, we actually run the command
   if [ "${DEBUG_LEVEL:-0}" -lt 2 ]; then
     if [ "$use_sudo" = true ]; then
       echo "This script requires administrative privileges. Continuing with sudo..."
-      sudo bash -c "$cmd"
+      sudo "$@"
     else
-      eval "$cmd"
+      "$@"
     fi
   else
     # Debug level 2 => skip
@@ -150,10 +179,15 @@ check_vc_symlink_local() {
 }
 
 # 0 if the remote $HOME/$name is a symlink, 1 otherwise (or on SSH failure).
+#
+# $name must go through shell_quote. ssh has no argv-passing mode --
+# everything after the host is joined into one string that the peer's login
+# shell parses -- so an unquoted name containing $(...) or a backtick executed
+# on the PEER. Confirmed exploitable against a live host on 2026-09-12.
 check_vc_symlink_remote() {
   local host="$1"
   local name="$2"
-  ssh -o BatchMode=yes "$host" "test -L \"\$HOME/$name\""
+  ssh -o BatchMode=yes "$host" "test -L \"\$HOME/\"$(shell_quote "$name")"
 }
 
 # Echo the canonical local home via the OS user record. macOS dscl source
@@ -305,6 +339,10 @@ find_unison_dir() {
   done
 
   if [ -n "$host" ]; then
+    # Audit: $create_stmt is interpolated into the remote command
+    # string, but it is one of exactly two internal literals -- empty, or
+    # `mkdir -p "$path";` -- and never carries user or peer data. No
+    # shell_quote needed; keep it that way if this branch is ever extended.
     local create_stmt=""
     [ "$create" = true ] && create_stmt='mkdir -p "$path";'
     ssh -o BatchMode=yes "$host" "

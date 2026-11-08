@@ -41,7 +41,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.0"
+VERSION="v2.1.1"
 
 # Default variables
 VOLUME_DIR="volume"
@@ -87,18 +87,20 @@ fi
 # STDIN_FLAG is unset, so veracrypt prompts exactly as before.
 NONINT_PW=false
 VERA_PW=""
-STDIN_FLAG=""
-CREATE_NONINT_FLAGS=""
+# Arrays, not strings -- these expand into an argv list rather than
+# being word-split by a shell.
+STDIN_FLAG=()
+CREATE_NONINT_FLAGS=()
 if [ "$USE_STDIN" = true ] || [ -n "${VERA_PASSWORD:-}" ]; then
   NONINT_PW=true
   VERA_PW="$(read_noninteractive_password "$USE_STDIN")"
   # veracrypt rejects --stdin unless --non-interactive is also set (true for
   # both --create and --mount), so the two always travel together.
-  STDIN_FLAG="--stdin --non-interactive"
+  STDIN_FLAG=(--stdin --non-interactive)
   # --random-source feeds entropy (no interactive collection); --no-size-check
   # keeps tiny (test) containers from being rejected against free-space
   # heuristics.
-  CREATE_NONINT_FLAGS="--stdin --non-interactive --random-source=/dev/urandom --no-size-check"
+  CREATE_NONINT_FLAGS=(--stdin --non-interactive --random-source=/dev/urandom --no-size-check)
 fi
 
 # 2. Create volume and mount directory if needed
@@ -111,44 +113,46 @@ MOUNT_POINT="$MOUNT_PATH/$CONTAINER_NAME"
 
 if [ ! -d "$VOLUME_PATH" ]; then
   info_msg "Creating volume directory '$VOLUME_PATH'..."
-  run_cmd_with_optional_sudo false "mkdir -p \"$VOLUME_PATH\""
+  run_cmd_with_optional_sudo false mkdir -p "$VOLUME_PATH"
 fi
 
 if [ ! -d "$MOUNT_PATH" ]; then
   info_msg "Creating mount directory '$MOUNT_PATH'..."
-  run_cmd_with_optional_sudo false "mkdir -p \"$MOUNT_PATH\""
+  run_cmd_with_optional_sudo false mkdir -p "$MOUNT_PATH"
 fi
 
 # 3. Create Veracrypt container and mount it at mount point
 info_msg "Creating VeraCrypt container '$CONTAINER_NAME' (size: $SIZE)"
 if [ "$NONINT_PW" = true ]; then
   printf '%s\n' "$VERA_PW" | run_cmd_with_optional_sudo false \
-    "veracrypt --text $CREATE_NONINT_FLAGS --create \"$CONTAINER_PATH\" --size \"$SIZE\" \
+    veracrypt --text ${CREATE_NONINT_FLAGS+"${CREATE_NONINT_FLAGS[@]}"} --create "$CONTAINER_PATH" --size "$SIZE" \
       --encryption AES --hash sha512 --filesystem hfs+ \
-      --volume-type=normal --pim=0 --keyfiles=\"\""
+      --volume-type=normal --pim=0 --keyfiles=
 else
-  run_cmd_with_optional_sudo false "veracrypt --text --create \"$CONTAINER_PATH\" --size \"$SIZE\" \
-    --encryption AES --hash sha512 --filesystem hfs+ \
-    --volume-type=normal --pim=0 --keyfiles=\"\""
+  run_cmd_with_optional_sudo false \
+    veracrypt --text --create "$CONTAINER_PATH" --size "$SIZE" \
+      --encryption AES --hash sha512 --filesystem hfs+ \
+      --volume-type=normal --pim=0 --keyfiles=
 fi
 
 info_msg "Mounting container at '$MOUNT_POINT'..."
-run_cmd_with_optional_sudo false "mkdir -p \"$MOUNT_POINT\""
+run_cmd_with_optional_sudo false mkdir -p "$MOUNT_POINT"
 if [ "$NONINT_PW" = true ]; then
   printf '%s\n' "$VERA_PW" | run_cmd_with_optional_sudo true \
-    "veracrypt --text $STDIN_FLAG --mount \"$CONTAINER_PATH\" \"$MOUNT_POINT\" --pim=0 --keyfiles=\"\""
+    veracrypt --text ${STDIN_FLAG+"${STDIN_FLAG[@]}"} --mount "$CONTAINER_PATH" "$MOUNT_POINT" --pim=0 --keyfiles=
 else
-  run_cmd_with_optional_sudo true "veracrypt --text --mount \"$CONTAINER_PATH\" \"$MOUNT_POINT\" --pim=0 --keyfiles=\"\""
+  run_cmd_with_optional_sudo true \
+    veracrypt --text --mount "$CONTAINER_PATH" "$MOUNT_POINT" --pim=0 --keyfiles=
 fi
 
 # 4. Create a top-level dir inside the container
 TOP_DIR="$MOUNT_POINT/$CONTAINER_NAME"
 info_msg "Creating top-level directory: $TOP_DIR"
-run_cmd_with_optional_sudo false "mkdir -p \"$TOP_DIR\""
+run_cmd_with_optional_sudo false mkdir -p "$TOP_DIR"
 
 # 5. Unmount
 info_msg "Unmounting container..."
-run_cmd_with_optional_sudo true "veracrypt --text --dismount \"$MOUNT_POINT\""
+run_cmd_with_optional_sudo true veracrypt --text --dismount "$MOUNT_POINT"
 
 info_msg "Container '$CONTAINER_NAME' created and unmounted successfully."
 

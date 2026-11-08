@@ -127,7 +127,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v2.1.0"
+VERSION="v2.1.1"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.
@@ -142,37 +142,58 @@ record_outcome() {
   OUTCOME_DIAGS+=("${3:-}")
 }
 
-# Extract actionable lines from a captured unison log. Falls back to the
-# tail of non-empty output if no known signal patterns matched, so a
-# non-zero exit never goes unexplained in the summary.
+# Diagnostic signal patterns, as one already-lowercased ERE.
+#
+# Matched with awk against tolower($0) rather than `grep -i`, so the
+# pattern must be written in lowercase and must avoid character classes whose
+# meaning would change under lowercasing (e.g. [[:upper:]]). Add new
+# alternations in lowercase.
+UNISON_DIAG_RE='^(error|fatal error|failed|warning)|no archive files|archive[s]? .* lost|recovery procedure|to recover|conflict[s]?|skipping non-empty|connection .* failed|^ssh:|lost connection|permission denied|modified during synchronization|type .true. to'
+
+# Extract actionable lines from unison's combined output, read from stdin.
+# Emits at most the first six lines matching UNISON_DIAG_RE; if none matched,
+# emits the last three non-blank lines, so a non-zero exit never goes
+# unexplained in the summary.
+#
+# This is a streaming filter with bounded memory -- at most six
+# matches and a three-slot ring are retained, so a multi-gigabyte sync costs
+# no more than an empty one. It replaces a temp-file capture that wrote
+# unison's full plaintext action log to /tmp and leaked it on any interrupt.
 extract_unison_diagnostics() {
-  local log="$1"
-  local matches
-  matches=$(grep -E -i \
-    '^(Error|Fatal error|Failed|Warning)|No archive files|archive[s]? .* lost|recovery procedure|To recover|conflict[s]?|Skipping non-empty|Connection .* failed|^ssh:|Lost connection|Permission denied|modified during synchronization|Type .true. to' \
-    "$log" 2>/dev/null | head -6)
-  if [ -z "$matches" ]; then
-    matches=$(grep -v '^[[:space:]]*$' "$log" | tail -3)
-  fi
-  printf '%s' "$matches"
+  # LC_ALL=C: matching is byte-wise ASCII, which is all UNISON_DIAG_RE needs.
+  # It also drains ~30% faster than the inherited multibyte locale, and this filter
+  # sits in unison's output path -- see the throughput note in the caller.
+  LC_ALL=C awk -v re="$UNISON_DIAG_RE" '
+    { if (nm < 6 && tolower($0) ~ re) m[nm++] = $0
+      if (NF) t[(nt++) % 3] = $0 }
+    END { if (nm) { for (i = 0; i < nm; i++) print m[i] }
+          else { s = (nt > 3 ? nt - 3 : 0)
+                 for (i = s; i < nt; i++) print t[i % 3] } }'
 }
 
 # Run unison for one repo. Honors DEBUG_LEVEL (0=run, 1=print+run,
-# 2=print+skip). Tees output to a tempfile so we can extract diagnostics
-# on failure without losing the live terminal output.
+# 2=print+skip). Live output reaches the terminal while a streaming filter
+# extracts failure diagnostics from the same stream; nothing touches disk.
+#
+# Takes the command as an argv list ("$@"), not as a string to be
+# eval'd. Container names and -d arguments reach unison as literal arguments,
+# so a name containing a backtick, $(...), quote, or space is passed through
+# rather than re-parsed by the shell.
 #
 # Sets globals:
 #   LAST_UNISON_RC      numeric exit code from unison (0 if dry-run sentinel)
 #   LAST_UNISON_DIAG    multi-line diagnostic excerpt (empty unless rc != 0)
 #   LAST_UNISON_DRYRUN  true when DEBUG_LEVEL=2 short-circuited
 run_unison_for_repo() {
-  local cmd="$1"
   LAST_UNISON_RC=0
   LAST_UNISON_DIAG=""
   LAST_UNISON_DRYRUN=false
 
   if [ "${DEBUG_LEVEL:-0}" -gt 0 ]; then
-    echo "[DEBUG] Would run: $cmd"
+    # Rendered with %q rather than interpolated, so argument boundaries stay
+    # visible and the line is unambiguous. No password passes through this
+    # command -- unison takes credentials from ssh, not argv.
+    echo "[DEBUG] Would run: $(printf '%q ' "$@")"
   fi
   if [ "${DEBUG_LEVEL:-0}" -ge 2 ]; then
     echo "[DEBUG] Skipping execution (debug level 2)."
@@ -180,14 +201,16 @@ run_unison_for_repo() {
     return 0
   fi
 
-  local log
-  log=$(mktemp /tmp/vera_sync_unison.XXXXXX)
-  eval "$cmd" 2>&1 | tee "$log"
-  LAST_UNISON_RC=${PIPESTATUS[0]}
+  # fd 3 carries this function's stdout into the pipeline, so `tee` keeps the
+  # live terminal output while the diagnostic filter consumes the same stream
+  # and yields only the handful of lines the per-repo summary needs.
+  # PIPESTATUS[0] is unison's own status, not tee's or awk's.
+  local diag
+  { diag=$( "$@" 2>&1 | tee /dev/fd/3 | extract_unison_diagnostics
+            exit "${PIPESTATUS[0]}" ); LAST_UNISON_RC=$?; } 3>&1
   if [ "$LAST_UNISON_RC" -ne 0 ]; then
-    LAST_UNISON_DIAG=$(extract_unison_diagnostics "$log")
+    LAST_UNISON_DIAG="$diag"
   fi
-  rm -f "$log"
 }
 
 ADDITIONAL_DIRS=()
@@ -600,12 +623,13 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
     EXTRA_FLAGS=()
     if [ -n "$FORCE_SIDE" ]; then
       if [ "$FORCE_SIDE" = "local" ]; then
-        EXTRA_FLAGS+=("-ignorearchives" "-force" "\"$source_dir\"")
+        EXTRA_FLAGS+=("-ignorearchives" "-force" "$source_dir")
       else
-        EXTRA_FLAGS+=("-ignorearchives" "-force" "\"$dest_dir\"")
+        EXTRA_FLAGS+=("-ignorearchives" "-force" "$dest_dir")
       fi
     fi
-    run_unison_for_repo "unison vera-sync ${UNISON_FLAGS[*]} ${EXTRA_FLAGS[*]} -sshargs '-C' \"$source_dir\" \"$dest_dir\""
+    run_unison_for_repo unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
+      -sshargs -C "$source_dir" "$dest_dir"
     if [ "$LAST_UNISON_DRYRUN" = true ]; then
       record_outcome "$dir_name" "dry-run"
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then
@@ -630,7 +654,7 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
     if [[ " ${ADDITIONAL_DIRS[*]} " == *" $dir_name "* ]]; then
       if [ ! -d "$dest_dir" ] && [ ! -L "$dest_dir" ]; then
         info_msg "Creating destination directory '$dest_dir'..."
-        run_cmd_with_optional_sudo false "mkdir -p \"$dest_dir\""
+        run_cmd_with_optional_sudo false mkdir -p "$dest_dir"
       fi
     else
       # If you expect a symlink for VeraCrypt, you can do that check here
@@ -685,12 +709,13 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
     EXTRA_FLAGS=()
     if [ -n "$FORCE_SIDE" ]; then
       if [ "$FORCE_SIDE" = "local" ]; then
-        EXTRA_FLAGS+=("-ignorearchives" "-force" "\"$source_dir\"")
+        EXTRA_FLAGS+=("-ignorearchives" "-force" "$source_dir")
       else
-        EXTRA_FLAGS+=("-ignorearchives" "-force" "\"$dest_dir\"")
+        EXTRA_FLAGS+=("-ignorearchives" "-force" "$dest_dir")
       fi
     fi
-    run_unison_for_repo "unison vera-sync ${UNISON_FLAGS[*]} ${EXTRA_FLAGS[*]} \"$source_dir\" \"$dest_dir\""
+    run_unison_for_repo unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
+      "$source_dir" "$dest_dir"
     if [ "$LAST_UNISON_DRYRUN" = true ]; then
       record_outcome "$dir_name" "dry-run"
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then

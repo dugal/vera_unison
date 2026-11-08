@@ -65,7 +65,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.0"
+VERSION="v2.1.1"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -84,11 +84,16 @@ list_archives_local() {
 }
 
 # Remote variant via SSH. Same output format.
+#
+# $unison_dir is whatever find_unison_dir resolved on the peer, which
+# on that side can be $UNISON -- operator-controlled, not an internal literal.
+# It is joined into a string the peer's shell parses, so it goes through
+# shell_quote for the same reason check_vc_symlink_remote's name does.
 list_archives_remote() {
   local host="$1"
   local unison_dir="$2"
   ssh -o BatchMode=yes "$host" "
-    unison_dir=\"$unison_dir\"
+    unison_dir=$(shell_quote "$unison_dir")
     [ -d \"\$unison_dir\" ] || exit 0
     for f in \"\$unison_dir\"/ar*; do
       [ -f \"\$f\" ] || continue

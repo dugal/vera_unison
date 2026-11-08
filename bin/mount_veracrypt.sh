@@ -45,7 +45,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.0"
+VERSION="v2.1.1"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -81,12 +81,14 @@ shift $((OPTIND - 1))
 # prompt. When inactive, the interactive prompt-and-mount flow is unchanged.
 NONINT_PW=false
 VERA_PW=""
-STDIN_FLAG=""
+# An array, not a string -- expands into an argv list rather than
+# being word-split by a shell.
+STDIN_FLAG=()
 if [ "$USE_STDIN" = true ] || [ -n "${VERA_PASSWORD:-}" ]; then
   NONINT_PW=true
   VERA_PW="$(read_noninteractive_password "$USE_STDIN")"
   # veracrypt rejects --stdin for --mount unless --non-interactive is also set.
-  STDIN_FLAG="--stdin --non-interactive"
+  STDIN_FLAG=(--stdin --non-interactive)
 fi
 
 # localhost mode is the default when SSD_NAME is omitted.
@@ -114,7 +116,7 @@ fi
 # Create mount directory if missing
 if [ ! -d "$MOUNT_PATH" ]; then
   info_msg "Creating mount directory: $MOUNT_PATH"
-  run_cmd_with_optional_sudo false "mkdir -p \"$MOUNT_PATH\""
+  run_cmd_with_optional_sudo false mkdir -p "$MOUNT_PATH"
 fi
 
 # Iterate over containers
@@ -142,19 +144,20 @@ for container_file in "$VOLUME_PATH"/*; do
   fi
   if [[ "$ans" =~ ^[Yy]$ ]]; then
     info_msg "Mounting '$container_name' -> '$mount_point'..."
-    run_cmd_with_optional_sudo false "mkdir -p \"$mount_point\""
+    run_cmd_with_optional_sudo false mkdir -p "$mount_point"
     if [ "$NONINT_PW" = true ]; then
       printf '%s\n' "$VERA_PW" | run_cmd_with_optional_sudo true \
-        "veracrypt --text $STDIN_FLAG --mount \"$container_file\" \"$mount_point\" --pim=0 --keyfiles=\"\""
+        veracrypt --text ${STDIN_FLAG+"${STDIN_FLAG[@]}"} --mount "$container_file" "$mount_point" --pim=0 --keyfiles=
     else
-      run_cmd_with_optional_sudo true "veracrypt --text --mount \"$container_file\" \"$mount_point\" --pim=0 --keyfiles=\"\""
+      run_cmd_with_optional_sudo true \
+        veracrypt --text --mount "$container_file" "$mount_point" --pim=0 --keyfiles=
     fi
 
     # Create symlink if internal dir exists
     if [ -d "$internal_dir" ]; then
       if [ ! -L "$symlink_path" ]; then
         info_msg "Creating symbolic link: $symlink_path -> $internal_dir"
-        run_cmd_with_optional_sudo false "ln -s \"$internal_dir\" \"$symlink_path\""
+        run_cmd_with_optional_sudo false ln -s "$internal_dir" "$symlink_path"
       else
         info_msg "Symbolic link '$symlink_path' already exists."
       fi

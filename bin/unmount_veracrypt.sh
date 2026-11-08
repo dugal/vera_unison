@@ -38,7 +38,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.0"
+VERSION="v2.1.1"
 
 INTERACTIVE=false
 NOEJECT=false
@@ -84,7 +84,7 @@ if [ -z "$MOUNTED_VOLUMES" ]; then
   # Possibly still eject if not -l or -n
   if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
     info_msg "Ejecting SSD '$SSD_NAME'..."
-    run_cmd_with_optional_sudo false "diskutil eject \"$BASE_DIR\""
+    run_cmd_with_optional_sudo false diskutil eject "$BASE_DIR"
   fi
   exit 0
 else
@@ -106,7 +106,7 @@ for mount_point in $MOUNTED_VOLUMES; do
   fi
 
   info_msg "Unmounting container at '$mount_point'..."
-  run_cmd_with_optional_sudo true "veracrypt --text --dismount \"$mount_point\""
+  run_cmd_with_optional_sudo true veracrypt --text --dismount "$mount_point"
   if [ $? -ne 0 ]; then
     error_msg "Failed to unmount '$mount_point'."
     ALL_UNMOUNTED=false
@@ -118,7 +118,7 @@ done
 if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
   if [ "$ALL_UNMOUNTED" = true ]; then
     info_msg "Ejecting SSD '$SSD_NAME'..."
-    run_cmd_with_optional_sudo false "diskutil eject \"$BASE_DIR\""
+    run_cmd_with_optional_sudo false diskutil eject "$BASE_DIR"
   else
     error_msg "One or more containers remain. Skipping SSD ejection."
     exit 1
