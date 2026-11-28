@@ -74,21 +74,140 @@ source_library() {
 source_library "common.sh" || exit 1
 
 # Avoids unison implicitly loading the user's default.prf.
-# Resolves the unison-dir per side via find_unison_dir rather than
-# pinning to ~/.unison -- on macOS without a pre-existing ~/.unison/, unison
-# resolves to ~/Library/Application Support/Unison/ natively, and we follow.
+#
+# Takes the resolved unison directory, because under per-container state relocation the
+# profile is per container: $UNISON fixes where vera-sync.prf is read from,
+# not just where archives live.
 ensure_unison_profile() {
-  local profile_dir
-  profile_dir=$(find_unison_dir --create)
+  local profile_dir="$1"
   local profile_file="$profile_dir/vera-sync.prf"
   # seed the baseline ignore profile when missing OR empty. The `-s`
   # test treats an empty file as uninitialized so v1.0.1+ users -- who already
   # have an empty vera-sync.prf from the managed-profile landing -- still get
   # the baseline ignores once IGNORE_PATTERNS is gone. Any non-empty
   # pre-existing profile is left untouched (the user extension point).
-  if [[ ! -e "$profile_file" || ! -s "$profile_file" ]]; then
+  [[ ! -e "$profile_file" || ! -s "$profile_file" ]] || return 0
+
+  # Per-container profiles: an in-container profile seeds from the global profile
+  # when that is non-empty, otherwise from the baseline. The seed-once rule is kept
+  # verbatim -- seeded once, preserved byte-for-byte thereafter -- and only
+  # its SOURCE changes. That carries existing customizations into each
+  # container for free (no hand copying, nothing stranded) and demotes
+  # ~/.unison/vera-sync.prf to a seed template: editing it later does not
+  # retro-apply, which is visible and honest rather than silently divergent.
+  # A future guarded-section mechanism would make propagation real for those who want it.
+  local seed_file
+  seed_file="$(find_unison_dir)/vera-sync.prf"
+  if [ "$profile_file" != "$seed_file" ] && [ -s "$seed_file" ]; then
+    cp "$seed_file" "$profile_file"
+    info_msg "Seeded '$profile_file' from '$seed_file' (seed template; edits there do not retro-apply)."
+  else
     write_baseline_profile "$profile_file"
   fi
+}
+
+# Decide which unison state directory this repo syncs with, and refuse the
+# half-migrated case.
+#
+# Adoption is by PRESENCE, not by a flag or a global switch: a container whose
+# internal-sibling state directory holds at least one ar* is relocated; one
+# whose state directory does not exist is not, and behaves exactly as before.
+# So migration is per container, needs no coordination with other containers,
+# and nothing changes for an install that has not migrated. There is also no
+# "forgot the flag" class, which would re-fingerprint from an emptied
+# ~/.unison -- footgun 1 -- on a single omission.
+#
+# Q4's MANDATORY guard lives here. `find_unison_dir --create` does mkdir -p
+# and ensure_unison_profile runs on every sync, so flipping the configuration
+# before moving the bytes otherwise yields an empty state directory that
+# passes every other check and silently re-fingerprints the whole tree. The
+# guard is coarse on purpose -- it asks "does any ar* live here" rather than
+# "does THIS pair's archive live here" -- so it needs no archive hash and no
+# connection. The first-sync discriminator is the cached canonical tuple: with no
+# cache there is no prior archive for this pair anywhere, so a container
+# created by `vera create` (which makes .unison) is correct by construction
+# rather than refused.
+#
+# Sets REPO_UNISON_DIR, REPO_RELOCATED, REPO_SERVERCMD. Returns 1 to skip.
+resolve_repo_state() {
+  local dir_name="$1" is_additional="$2"
+  REPO_UNISON_DIR=""
+  REPO_RELOCATED=false
+  REPO_SERVERCMD=""
+
+  # `-d` plain directories have no container to host state, and the
+  # derivation FAILS OPEN for them: `..` is resolved after the symlink, so for
+  # a plain directory under $HOME it lands back on the plaintext ~/.unison
+  # while reporting itself as relocated (measured on `-d home`). Gate on the
+  # symlink, which is what makes the derivation land inside a container. The
+  # policy is therefore per root rather than global, and that is stated in the
+  # README rather than left to be discovered.
+  if [ "$is_additional" = true ] || ! is_container_symlink "$dir_name" "$HOME_DIR"; then
+    REPO_UNISON_DIR=$(find_unison_dir --create)
+    return 0
+  fi
+
+  local state_dir legacy_dir state_ar legacy_ar
+  state_dir=$(container_state_dir "$dir_name" "$HOME_DIR")
+  legacy_dir=$(find_unison_dir)
+
+  # Never --create the state directory. Its absence means "not migrated", and
+  # creating it is the operator's signal that they intend to relocate. It is
+  # also what makes the unmounted case fail closed: with the container
+  # unmounted $HOME/<name> is a dangling symlink, so the path yields ENOENT
+  # rather than a freshly created plaintext directory.
+  if [ ! -d "$state_dir" ]; then
+    REPO_UNISON_DIR=$(find_unison_dir --create)
+    return 0
+  fi
+
+  state_ar=$(archive_count "$state_dir")
+  legacy_ar=$(archive_count "$legacy_dir")
+
+  if [ "$state_ar" -eq 0 ] && [ "$legacy_ar" -gt 0 ] \
+     && [ -f "$(vera_sync_cache_file "$dir_name")" ]; then
+    warn_msg "Refusing to sync '$dir_name': state directory '$state_dir' exists but holds no archives, while '$legacy_dir' still holds $legacy_ar."
+    warn_msg "That is a half-finished relocation. Syncing now would re-fingerprint the whole tree from an empty archive directory, which can resurrect deleted files and raise conflicts across every path."
+    warn_msg "Move this container's archives into the state directory (see 'Relocating unison state' in the README; 'unison -showarchive' names the exact ar* files for a pair), or remove '$state_dir' to keep using '$legacy_dir'."
+    record_outcome "$dir_name" "skipped: half-migrated state dir"
+    return 1
+  fi
+
+  REPO_RELOCATED=true
+  REPO_UNISON_DIR="$state_dir"
+  REPO_SERVERCMD=$(remote_servercmd_for_container "$dir_name")
+  return 0
+}
+
+# Responder-side half of the migration guard.
+#
+# The initiator dictates the responder's $UNISON, so on the first relocated
+# run the responder writes into its own container while its old archives stay
+# in its ~/.unison -- footgun 1 from the other end, and the initiator-side
+# guard cannot see it. One ssh round trip answers it: the existing remote
+# preflights already establish that the container is mounted there, so by the
+# time this runs the peer's state directory is reachable.
+#
+# Returns 1 to skip the repo.
+check_remote_state_migrated() {
+  local dir_name="$1" host="$2"
+  local probe ex sc lc
+  probe=$(remote_state_probe "$host" "$dir_name")
+  if [ -z "$probe" ]; then
+    warn_msg "Could not probe remote unison state for '$dir_name' on $host; proceeding."
+    return 0
+  fi
+  read -r ex sc lc <<< "$probe"
+  if [ "${sc:-0}" -eq 0 ] && [ "${lc:-0}" -gt 0 ]; then
+    warn_msg "Refusing to sync '$dir_name': this side is relocated but $host still holds $lc archive(s) in its own unison directory and none in the container."
+    warn_msg "The relocation is dictated to the responder, so syncing now would re-fingerprint on $host from an empty archive directory. Relocate on $host too (the procedure is per node across a topology), or remove this side's state directory."
+    record_outcome "$dir_name" "skipped: remote not relocated"
+    return 1
+  fi
+  if [ "${ex:-0}" -eq 0 ]; then
+    info_msg "Remote '$host' has no state directory for '$dir_name' yet; unison will create it inside the container on this run."
+  fi
+  return 0
 }
 
 # Probe the remote host for VeraCrypt-mounted container names.
@@ -127,7 +246,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v2.1.1"
+VERSION="v2.2.0"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.
@@ -169,6 +288,32 @@ extract_unison_diagnostics() {
     END { if (nm) { for (i = 0; i < nm; i++) print m[i] }
           else { s = (nt > 3 ? nt - 3 : 0)
                  for (i = s; i < nt; i++) print t[i % 3] } }'
+}
+
+# Resolve the ssh wrapper unison is told to use in remote mode
+# (-sshcmd). OpenSSH puts any non-tty stdio descriptor into O_NONBLOCK, and
+# the stderr unison hands ssh is the same pipe as unison's stdout (merged
+# below), so plain ssh turns unison's stdout non-blocking and a reconciliation
+# burst dies with Sys_blocked_io. The wrapper gives ssh a private stderr pipe.
+# Measured: plain ssh crashes at ~790 lines into a stalled reader; the wrapper
+# completes 4000+ lines, 3/3.
+#
+# Dev tree: bin/ssh_private_stderr.sh beside this script. Installed:
+# libexec/ssh-private-stderr beside libexec/sync. Prints the path, or nothing
+# when neither exists -- the caller then falls back to plain ssh, which is
+# exactly the pre-fix behavior, so a packaging slip degrades rather than
+# breaks.
+find_ssh_wrapper() {
+  local dir
+  dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  local cand
+  for cand in "$dir/ssh_private_stderr.sh" "$dir/ssh-private-stderr"; do
+    if [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
 }
 
 # Run unison for one repo. Honors DEBUG_LEVEL (0=run, 1=print+run,
@@ -224,6 +369,7 @@ INTERACTIVE_MODE=false
 ADD_VERSIONNO=false
 FORCE_SIDE=""
 SKIP_REMOTE_MOUNT_CHECK=false
+SSH_WRAPPER=""   # set in remote mode by find_ssh_wrapper
 SSD_NAME=""
 BASE_DIR=""
 
@@ -317,6 +463,11 @@ if [ "$REMOTE_MODE" = true ]; then
     info_msg "Canonicalized -r $REMOTE_HOST -> $CANONICAL_REMOTE"
   fi
   BASE_DIR="$CANONICAL_REMOTE"
+  # The ssh unison uses must not share unison's stdout pipe.
+  SSH_WRAPPER=$(find_ssh_wrapper) || {
+    SSH_WRAPPER=""
+    warn_msg "ssh wrapper not found beside $(basename "$0"); using plain ssh. A large change listing may fail with Sys_blocked_io -- 'vera sync -q' avoids it."
+  }
 else
   # local => need SSD_NAME
   SSD_NAME="${1:-}"
@@ -453,7 +604,10 @@ if [ ${#DIRS_TO_SYNC[@]} -eq 0 ]; then
   exit 0
 fi
 
-ensure_unison_profile
+# ensure_unison_profile moved INSIDE the discovery loop (per-container profiles):
+# the profile is per container, so it cannot be seeded once before the roots
+# are known. This re-orders every preflight that reads the profile and is the
+# main mechanical cost of the decision.
 
 # Build unison flags from common
 UNISON_FLAGS=($(build_unison_flags))
@@ -540,6 +694,19 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
     info_msg "First sync for '$dir_name' -- unison archive will be created."
   fi
 
+  # Resolve this repo's unison state directory, refuse a half-finished
+  # relocation, and seed the per-container profile. Must precede the unison
+  # invocation and every preflight that reads the profile.
+  if ! resolve_repo_state "$dir_name" "$is_additional"; then
+    echo
+    continue
+  fi
+  ensure_unison_profile "$REPO_UNISON_DIR"
+  if [ "$REPO_RELOCATED" = true ]; then
+    info_msg "Unison state for '$dir_name' is relocated into the container: '$REPO_UNISON_DIR'."
+    warn_state_paths_outside_container "$REPO_UNISON_DIR" "$HOME_DIR/$dir_name/.."
+  fi
+
   if [ "$REMOTE_MODE" = true ]; then
     # skip if remote container is not mounted (unless -X or
     # this is an additional -d directory, which is not a veracrypt
@@ -575,6 +742,16 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
           echo
           continue
         fi
+      fi
+    fi
+
+    # Responder-side migration guard. Deliberately after the
+    # mounted-container checks above: a container that is not mounted on the
+    # peer must report that, not "the peer is not relocated".
+    if [ "$REPO_RELOCATED" = true ] && [ "$SKIP_REMOTE_MOUNT_CHECK" = false ]; then
+      if ! check_remote_state_migrated "$dir_name" "$REMOTE_HOST"; then
+        echo
+        continue
       fi
     fi
 
@@ -628,17 +805,33 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
         EXTRA_FLAGS+=("-ignorearchives" "-force" "$dest_dir")
       fi
     fi
-    run_unison_for_repo unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
+    # $UNISON is scoped to this invocation on both sides -- exported
+    # for our own unison call, and carried to the responder inline by
+    # -servercmd. Nothing persists in either machine's environment, rc files,
+    # or sshd config. One computed value drives both, plus the two probe
+    # channels below.
+    SERVER_FLAGS=()
+    [ -n "$REPO_SERVERCMD" ] && SERVER_FLAGS=("-servercmd" "$REPO_SERVERCMD")
+    # Route ssh through the private-stderr wrapper (see
+    # find_ssh_wrapper). Resolved once per run, before the loop.
+    [ -n "$SSH_WRAPPER" ] && SERVER_FLAGS+=("-sshcmd" "$SSH_WRAPPER")
+    run_unison_for_repo env UNISON="$REPO_UNISON_DIR" \
+      unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
+      ${SERVER_FLAGS+"${SERVER_FLAGS[@]}"} \
       -sshargs -C "$source_dir" "$dest_dir"
     if [ "$LAST_UNISON_DRYRUN" = true ]; then
       record_outcome "$dir_name" "dry-run"
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then
       record_outcome "$dir_name" "ok"
       # Rule 7: refresh cached canonical tuple from observed state.
-      l_hash=$(capture_local_archive_hash)
+      l_hash=$(capture_local_archive_hash "$REPO_UNISON_DIR")
       r_hash=""
       if [ "$SKIP_REMOTE_MOUNT_CHECK" = false ]; then
-        r_hash=$(capture_remote_archive_hash "$REMOTE_HOST")
+        if [ "$REPO_RELOCATED" = true ]; then
+          r_hash=$(capture_remote_archive_hash "$REMOTE_HOST" "$(remote_state_dir_expr "$dir_name")")
+        else
+          r_hash=$(capture_remote_archive_hash "$REMOTE_HOST")
+        fi
       fi
       write_cached_tuple "$dir_name" "$source_dir" "$dest_dir" "$local_unison_ver" "$l_hash" "$r_hash" || true
     else
@@ -714,7 +907,8 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
         EXTRA_FLAGS+=("-ignorearchives" "-force" "$dest_dir")
       fi
     fi
-    run_unison_for_repo unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
+    run_unison_for_repo env UNISON="$REPO_UNISON_DIR" \
+      unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
       "$source_dir" "$dest_dir"
     if [ "$LAST_UNISON_DRYRUN" = true ]; then
       record_outcome "$dir_name" "dry-run"
@@ -722,7 +916,7 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       record_outcome "$dir_name" "ok"
       # Rule 7: refresh cached canonical tuple from observed state.
       # Local SSD mode has no separate remote; remote_archive_hash stays empty.
-      l_hash=$(capture_local_archive_hash)
+      l_hash=$(capture_local_archive_hash "$REPO_UNISON_DIR")
       write_cached_tuple "$dir_name" "$source_dir" "$dest_dir" "$local_unison_ver" "$l_hash" "" || true
     else
       record_outcome "$dir_name" "fail rc=$LAST_UNISON_RC" "$LAST_UNISON_DIAG"

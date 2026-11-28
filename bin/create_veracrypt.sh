@@ -41,7 +41,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.1"
+VERSION="v2.2.0"
 
 # Default variables
 VOLUME_DIR="volume"
@@ -149,6 +149,17 @@ fi
 TOP_DIR="$MOUNT_POINT/$CONTAINER_NAME"
 info_msg "Creating top-level directory: $TOP_DIR"
 run_cmd_with_optional_sudo false mkdir -p "$TOP_DIR"
+
+# 4b. Create the unison state directory as a SIBLING of the top-level dir
+# (the internal-sibling layout). The top-level dir is the replica root vera-sync hands unison, so a
+# sibling is inside the encrypted filesystem but above the replica -- unison
+# never traverses it, which is what makes containment structural rather than
+# an ignore. Creating it here means a new container is correct by
+# construction: `vera sync` adopts the relocated placement for any container
+# whose state directory exists, so nothing further is needed for this one.
+STATE_DIR="$MOUNT_POINT/.unison"
+info_msg "Creating unison state directory: $STATE_DIR"
+run_cmd_with_optional_sudo false mkdir -p "$STATE_DIR"
 
 # 5. Unmount
 info_msg "Unmounting container..."

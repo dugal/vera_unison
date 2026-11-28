@@ -16,7 +16,7 @@
 # opt/bin/vera into the Cellar).
 #
 
-VERSION="v2.1.1"
+VERSION="v2.2.0"
 
 usage() {
   cat <<'EOF'
@@ -27,7 +27,7 @@ Subcommands:
   mount      Mount VeraCrypt containers from a base directory
   unmount    Unmount all VeraCrypt containers under a base directory
   sync       Synchronize home dirs to an SSD or a remote host
-  diag       Read-only diagnostics for cache-vs-on-disk drift
+  diag       Read-only diagnostics for sync state and profile drift
   selftest   Self-contained live-unison smoke test on a throwaway volume
 
 Run 'vera <subcommand> --help' for subcommand-specific usage.

@@ -395,8 +395,9 @@ build: stamp
 	scripts/inline-lib bin/sync_volumes.sh       lib/common.sh > $(LIBEXECDIR)/sync
 	scripts/inline-lib bin/vera_diag.sh          lib/common.sh > $(LIBEXECDIR)/diag
 	scripts/inline-lib bin/selftest_veracrypt.sh lib/common.sh > $(LIBEXECDIR)/selftest
+	cp bin/ssh_private_stderr.sh $(LIBEXECDIR)/ssh-private-stderr
 	cp bin/vera bin/vera-create bin/vera-mount bin/vera-unmount bin/vera-sync bin/vera-diag bin/vera-selftest $(BINDIR)/
-	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
+	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
 
 $(TEST_ENV):
 	echo "#!/bin/bash" > $(TEST_ENV)

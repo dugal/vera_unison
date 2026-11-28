@@ -61,11 +61,11 @@ one's flags.
 
 | Subcommand | Description |
 |---|---|
-| `vera create` | Create a new VeraCrypt container of a given size and initialize a top-level directory |
+| `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory |
 | `vera mount` | Walk a `volume/` directory, prompt per container, mount each, and link `<base>/<name>` into the container |
 | `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
 | `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
-| `vera diag` | Inspect vera sync's cached canonical tuple and on-disk Unison archives per side (read-only) |
+| `vera diag` | Read-only diagnostics: `sync` inspects vera sync's cached canonical tuple against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
 | `vera selftest` | Live-Unison sync smoke: drive a real sync on a throwaway volume and assert the seeded ignores are honoured (isolated, idempotent, no sudo). `--full` runs the whole create/mount/sync/unmount pipeline over a real encrypted container (needs VeraCrypt + macFUSE + sudo) |
 
 The flat names `vera-create`, `vera-mount`, `vera-unmount`, `vera-sync`,
@@ -228,6 +228,7 @@ vera diag sync                       # all locally-mounted containers, local sid
 vera diag sync personal              # one container
 vera diag sync -r user@host          # add remote-side probe over SSH
 vera diag sync --all -r user@host    # every container with a cached tuple, both sides
+vera diag profile                    # which baseline entries each profile is missing
 ```
 
 The output groups by container and ends with a findings line. "No
@@ -235,6 +236,13 @@ findings" is the healthy state; surfaced findings name the specific
 drift (empty cached hash with archives present on disk, cached hash
 not matching any on-disk archive, mismatched local/remote
 Unison-dirs, etc.) with enough context to act on.
+
+`vera diag sync` also reports each container's placement (`relocated` or
+`legacy`) and whether either migration guard would make `vera sync` refuse
+it. `vera diag profile` compares the global seed template and each mounted
+container's `vera-sync.prf` against the current baseline and prints the
+exact lines a profile is missing. It writes nothing and always exits 0, and
+an unmounted container is reported as unreadable rather than clean.
 
 ### Recovery: forced sync with an explicit winning side
 
@@ -273,7 +281,16 @@ file missing or empty, `vera sync` seeds it with a baseline set of
 # vera-sync managed profile (seeded once on first run; not modified afterward).
 # You may add, remove, or change unison directives below; vera-sync will
 # preserve any non-empty contents byte-for-byte.
+#
+# The BEGIN/END markers delimit what vera-sync considers its own baseline.
+# Nothing rewrites them today; `vera diag profile` reads the baseline to
+# report what a profile is missing, and never writes.
 
+# BEGIN vera-sync managed section: baseline-prefs
+log = false
+# END vera-sync managed section: baseline-prefs
+
+# BEGIN vera-sync managed section: baseline-ignores
 ignore = Name .DS_Store
 ignore = Name ._*
 ignore = Name Thumbs.db
@@ -284,7 +301,26 @@ ignore = Name .unison
 ignore = Name unison.log
 ignore = Name .svn
 ignore = Name .worktrees
+ignore = Name .venv*
+ignore = Name node_modules
+ignore = Name __pycache__
+ignore = Name *.pyc
+ignore = Name .git
+# END vera-sync managed section: baseline-ignores
 ```
+
+`log = false` is there because Unison's logging defaults to **on** and
+writes `unison.log` into your Unison directory -- a plaintext,
+full-path record of everything it moved, sitting outside the encrypted
+container and outliving the mount. The ignore patterns cover
+regenerable machine-specific state: a virtualenv hardcodes absolute
+paths and links a specific interpreter build, and bytecode carries an
+interpreter-version magic number, so copying either produces something
+that fails on the far side while looking intact. `__pycache__` and
+`*.pyc` are both listed because neither covers the other --
+`__pycache__` alone still copies a loose `.pyc` sitting beside its
+source, and `*.pyc` alone still copies an empty `__pycache__`
+directory.
 
 This file is a **user extension point**. After it has been seeded, you
 may add, remove, or change any Unison directives in it -- extra `ignore`
@@ -295,6 +331,267 @@ every subsequent run, so your edits survive across syncs and across
 upgrades. To reset to the seeded baseline, delete (or empty) the file and
 run `vera sync` again.
 
+The BEGIN/END comments mark the region `vera sync` seeded. Nothing reads
+them back today -- they are there so a future version can update its own
+baseline without having to guess which lines it wrote and which you did.
+Editing inside the markers is fine; they are ordinary Unison comments.
+
+#### If you already have a profile, the new baseline did NOT reach you
+
+`vera sync` seeds this file **once** and then never touches it. That is
+the guarantee that makes it a safe place for your own settings, but it
+has a consequence worth stating plainly: when a new release adds to the
+baseline, your existing profile does not get the addition. You have to
+add it yourself.
+
+To see exactly what your profiles are missing:
+
+```bash
+vera diag profile          # the seed template, plus every container's own profile
+vera diag profile -r       # only the profiles that need attention
+```
+
+It prints the precise lines to paste. It is strictly read-only -- it
+never edits a profile, never creates a directory, and always exits 0;
+nothing in `vera sync` depends on it.
+
+Two details it is careful about. It reports a pattern as missing rather
+than guessing that something you wrote covers it, so an occasional
+false alarm you can dismiss is possible -- but it will not tell you a
+pattern is present when it is not. And it reports a container it cannot
+read (because the container is not mounted) as unreadable rather than as
+clean; mount it and re-run to check it.
+
+**Which machines need the edit.** This is per *role*, not per machine
+pair. The action log is written by the side that **initiates** the sync,
+so every machine you ever run `vera sync` from needs the edit --
+which in a hub topology is several machines, while a node that only ever
+receives syncs needs nothing. The ignore patterns likewise take effect
+from the initiating side's profile.
+
+**The old log is not deleted for you.** `log = false` stops new writes;
+it does not remove what is already there. On each initiating machine:
+
+```bash
+ls -l ~/.unison/unison.log          # see how much is there first
+rm ~/.unison/unison.log
+```
+
+On macOS, deleting it does **not** immediately remove the plaintext from
+local APFS snapshots -- those typically hold it for around 24 hours. If
+that matters to you, either wait for the snapshots to rotate or remove
+them explicitly with `tmutil deletelocalsnapshots <timestamp>`, noting
+that doing so gives up your local undo window. Whether your Time Machine
+destination also retains a copy is unestablished; if it does, the
+retention is Time Machine's own policy rather than 24 hours.
+
+### Syncing a directory derived from git
+
+`.git` is in the baseline ignore list, which prevents the worst outcome
+but does **not** make it safe to file-sync a repository. Read this
+before pointing `vera sync` at anything derived from a git checkout.
+
+**Why `.git` is excluded.** Letting Unison sync `.git` is wrong in every
+topology, not just risky in some. The object store merges silently in
+both directions while refs, the index and the reflogs conflict and never
+converge -- so each side ends up holding the other's commit as an
+unreachable dangling object, and `git fsck` still exits 0. There is no
+configuration that makes it work.
+
+**Limit 1: this prevents corruption, not data loss.** Excluding `.git`
+stops the object store from being mangled. It does nothing about the
+real hazard, which is syncing a working tree at all. If a directory
+under `vera sync` is a git working tree and git is used on **both**
+machines, each side has its own independent `.git` at its own HEAD, so
+synced files show up as unexpected modifications or untracked files. The
+two ways out are both bad. Commit on both sides and the histories
+diverge permanently, with duplicated content that can never merge
+because the duplicate commits share no ancestry. Or clean up on one side
+with `git checkout .`, `git reset --hard`, or `git clean -fd` -- and
+that reversion propagates to the other machine on the next sync, because
+`vera sync` always runs Unison with `-auto`. The second is muscle memory;
+it is what anyone does on seeing unexpected changes. In testing, a
+single `git clean -fd` on one side deleted a *committed* file from the
+other machine's working tree, with no prompt.
+
+**Limit 2: bare repositories get no protection at all.** A bare repo has
+no `.git` component for the pattern to match, so `bare.git/` -- and any
+suffix-less equivalent -- syncs in full, with the same corruption
+mechanism and no working tree to cushion it.
+
+**The recommendation.** Do not file-sync repositories that are used on
+more than one machine. Exclude the repository directory in your profile
+and move changes through a git remote instead:
+
+```
+ignore = BelowPath projects/myrepo
+```
+
+Note the object of exclusion is the **repository directory**, not its
+`.git`. Excluding only the `.git` is the hazardous case above, just
+spelled differently.
+
+**The one case that is genuinely fine, with two caveats.** Backing up a
+directory for read-only use is safe: the destination is cold storage,
+never edited, and git is never run there. But be clear about what you
+are relying on.
+
+1. **Read-only is a convention you maintain, not a mode `vera sync`
+   provides.** Sync is bidirectional and always passes `-auto`, so an
+   accidental edit or deletion at the "backup" propagates back and
+   destroys the original. Unison has one-way primitives; `vera sync`
+   does not currently expose them.
+2. **This is not a backup of a repository.** With `.git` excluded, what
+   reaches the destination is one checked-out state -- no history,
+   branches, tags, stash, or reflog. If you need the repository backed
+   up, use `git bundle`, a remote, or exclude the tree and back it up by
+   other means.
+
+### Relocating Unison state into the container
+
+Unison keeps an *archive* per replica pair: a complete index of every path it
+has seen, with filenames in the clear. By default it lives in your Unison
+directory (`~/.unison`), which is outside the encrypted container and survives
+unmounting -- so `strings` on one archive file recovers the entire file list of
+a container that is otherwise sealed. The same directory holds Unison's backup
+copies of replaced files, which are file *contents*, not just names.
+
+Unison cannot run without archives. The fix is to move them inside the
+container, which `vera sync` supports per container:
+
+```
+~/volume/mydata                        the container file
+~/mount/mydata/mydata                  what gets synced (the replica root)
+~/mount/mydata/.unison                 Unison's state for this container
+~/mount/mydata/.unison/ar*, fp*            the archives
+~/mount/mydata/.unison/backup/             replaced-file backups
+~/mount/mydata/.unison/vera-sync.prf       this container's own profile
+~/mydata -> ~/mount/mydata/mydata      the mount symlink vera already makes
+```
+
+The state directory is a **sibling** of the directory that gets synced, not
+inside it, so Unison never walks into it: it cannot copy itself to the other
+side, and `vera sync -F` cannot reach it either. It is reachable as
+`~/<name>/../.unison` through the mount symlink, which means only the
+container *name* has to match across your machines -- usernames, `/Users` vs
+`/home`, and different mount directories do not have to.
+
+**Containers created by `vera create` already have it.** A container created
+by this version has the `.unison` directory from the start, and its first sync
+uses it. Nothing below applies to a new container.
+
+**`vera sync` relocates a container when its state directory exists**, and
+otherwise behaves exactly as it always has. There is no flag and no global
+switch: you migrate one container at a time, and `vera sync` never creates the
+directory for you, because creating it is how you say you want this.
+
+#### Migrating an existing container
+
+Do this **per machine, for every machine you sync this container between** --
+see footgun 2. Mount the container first.
+
+1. Find the archive files belonging to this pair:
+
+   ```bash
+   vera diag sync -r user@host        # or: vera diag sync mySSD
+   ```
+
+   The archives for the pair you are migrating are tagged `[matches cached
+   local_archive_hash]`. If there is no tag (you have not synced recently),
+   `unison vera-sync -showarchive -batch ~/<name> <the other root>` prints
+   `hashcode is <hash>` for each side, and the files are `ar<hash>` and
+   `fp<hash>`.
+
+2. Create the state directory and **move** -- not copy -- those files into it:
+
+   ```bash
+   mkdir -p ~/<name>/../.unison
+   mv ~/.unison/ar<hash> ~/.unison/fp<hash> ~/<name>/../.unison/
+   ```
+
+   Leave the profile alone; `vera sync` seeds the container's own copy from
+   `~/.unison/vera-sync.prf` on the next run, so your customizations come
+   along. If you have set a `backupdir`, move its contents too, or accept
+   starting fresh.
+
+3. Run `vera sync` as usual and confirm the placement:
+
+   ```bash
+   vera diag sync -r user@host | grep placement
+   # placement   relocated (in container, above the replica root)
+   ```
+
+4. When every machine for this container is done, remove what is left behind:
+
+   ```bash
+   ls -l ~/.unison          # check what is still there and whose it is
+   rm ~/.unison/ar<hash> ~/.unison/fp<hash>
+   ```
+
+   Deleting unlinks the file; it does not overwrite the blocks, and FileVault
+   is the control for that layer. On macOS, deleting also does **not**
+   immediately remove the plaintext from local APFS snapshots -- those
+   typically hold it for around 24 hours. Either wait for them to rotate or
+   remove them explicitly with `tmutil deletelocalsnapshots <timestamp>`,
+   noting that doing so gives up your local undo window. Whether your Time
+   Machine destination also retains a copy is unestablished; if it does, the
+   retention is Time Machine's own policy rather than 24 hours.
+
+   Do not delete the whole directory: it holds archives for every *other* pair
+   you sync, plus your seed template.
+
+#### Three things that go wrong
+
+1. **Pointing Unison at an empty archive directory is equivalent to deleting
+   the archives.** With no archive, a file present on one side and absent on
+   the other is indistinguishable from a new file, so deletions come back and
+   conflicts appear across the whole tree. That is why step 2 is a `mv`. If
+   you create the directory but do not move the files, `vera sync` refuses the
+   container and says so -- it does not sync and then explain.
+
+   A related signal: if Unison greets the next run with *"No archive files
+   were found for these roots"*, it did not find the archive you moved -- you
+   moved a different pair's files, or moved them somewhere else. That warning
+   is normal on a genuine first sync and is a red flag on a migration. Answer
+   `q` and check before letting it proceed. `vera sync`'s own refusal cannot
+   catch this one: it asks whether *any* archive is in the state directory,
+   not whether *this pair's* archive is, which is deliberate -- the precise
+   question needs the archive hash, and the project does not reimplement it.
+
+2. **Every machine has to be migrated, and the one in front of you decides for
+   the other.** The side that starts the sync tells the other side where its
+   state lives, inline on the Unison command, so there is nothing to configure
+   on the far machine -- but its archives still have to be in the right place.
+   Until they are, `vera sync` refuses that container and names the host. In a
+   hub topology this is per node, not per pair.
+
+3. **An unmounted container's mount point is an ordinary writable
+   directory.** Here that fails safe rather than silently: with the container
+   unmounted, `~/<name>` is a dangling symlink, so the state path does not
+   exist and cannot be created -- nothing is written in the clear. It stays
+   worth knowing if you point `backupdir` or `logfile` somewhere by hand.
+
+#### The log and the backups are placed separately
+
+Relocating the state directory moves the archives and -- because Unison's
+default backup location is inside it -- the backups too. The log is a separate
+setting. Logging is off in the seeded baseline (`log = false`); if you turn it
+back on without also pointing `logfile` inside the container, you have
+reinstated exactly the plaintext record the baseline exists to avoid.
+
+`vera sync` warns, naming the path, when `UNISONBACKUPDIR`, `backupdir` or
+`logfile` resolves outside the container. It is a warning, not a refusal --
+they are your settings -- and relative values resolve against the state
+directory, so `backupdir = backups` stays inside and does not warn.
+
+#### Extra directories (`-d`) keep plaintext state
+
+A `-d` directory is a plain directory in your home, not a container, so there
+is nowhere inside encryption to put its state and it keeps using `~/.unison`.
+A plaintext index of plaintext content is not a leak of encrypted content, but
+it does mean the policy is per directory rather than global, and that Unison's
+log -- if you re-enable it -- is in the clear for those runs.
+
 ### Verify your installation
 
 `vera selftest` confirms a fresh install actually works before you trust
@@ -302,7 +599,9 @@ it with real data. It comes in two tiers.
 
 **Default -- the sync smoke.** Drives a real `vera sync` run in SSD mode
 against a throwaway disk image and asserts the seeded ignore patterns
-(including `.worktrees`) are honoured while real content transfers.
+(including `.worktrees`, `.git`, `.venv*`, `node_modules`, `__pycache__` and
+`*.pyc`) are honoured while real content transfers, and that no `unison.log`
+is written.
 VeraCrypt is mocked, so this needs no sudo and no encrypted container:
 
 ```bash
@@ -339,6 +638,123 @@ appears in `ps` output or the `-D`/`-E` debug echo. `$VERA_PASSWORD` is an
 environment fallback. These are what let `--full` run unattended; the
 default for both commands remains an interactive prompt.
 
+## What vera_unison leaves outside the containers
+
+The encryption is VeraCrypt's and the transport is SSH; both are sound. What
+this section is about is the sync machinery's own bookkeeping, which can
+describe encrypted content in the clear and outlive the mount.
+
+**The threat this addresses:** someone who can read a disk while your
+containers are *unmounted* -- a lost or stolen laptop, an unencrypted backup,
+a forensic image, a compromised account that can read your home directory.
+**Not addressed:** anyone present while a container is mounted (the plaintext
+is then just the plaintext), network observers (everything runs over SSH;
+peer, timing and volume remain visible), and deleted-but-not-overwritten
+blocks on disk. For that last one, use whole-disk encryption (FileVault); it
+is the right control for that layer and this project is not.
+
+### Think in roles, not "local and remote"
+
+What a machine accumulates depends on the **role it plays in a given sync**,
+and the same machine can play different roles for different peers:
+
+- **Initiator** -- the machine where you run `vera sync`. In SSD mode and
+  localhost mode this is the only machine involved.
+- **Responder** -- the machine `vera sync -r user@host` reaches over SSH. It
+  never runs vera itself during the sync.
+- **Hub** -- a machine that is a responder for one peer and an initiator
+  toward another. It carries the union of both, for every peer it has.
+
+| Artifact | Initiator | Responder | What it reveals | With this version |
+|---|---|---|---|---|
+| Unison archives (`ar*`, `fp*`) | yes | yes | Every path, size and mtime in the container: a plaintext file index | Inside the container once that container is relocated |
+| Unison backups (only if you set `backup`) | yes | yes | Contents of replaced files | Inside the container with the archives, unless `backupdir` points elsewhere (`vera sync` warns) |
+| `unison.log` | yes | no | Every sync action, with full paths | Off in the seeded baseline (`log = false`) |
+| `vera-sync.prf` | yes | no | Your ignore rules -- and any `ignore = Path {...}` line Unison appended when you pressed `I` at a prompt | Per-container copy inside the container once relocated |
+| `~/.vera-sync/last-sync.*` | yes | no | Container names, peer user/host/port, last-sync times | Unchanged (used by `vera diag sync`) |
+| `~/volume/<name>` | yes | yes | Container names, exact sizes, mtimes | Unchanged -- the file *is* the container |
+| `~/mount/<name>`, `~/<name>` | yes | yes | Container names | Unchanged -- the layout contract |
+| Shell history | yes | no | Your `vera` invocations | Not vera's to manage |
+
+A row reading "yes" for a responder means *only* if that machine holds the
+corresponding replica; a responder also holds whatever its own role as an
+initiator adds, which is the hub case below.
+
+### What to do, per role
+
+**On every initiator:**
+
+1. Make sure logging is off. A profile seeded by an older version does not
+   have `log = false`; `vera diag profile` names what yours is missing. Then
+   delete the old log -- see "If you already have a profile" above.
+2. Relocate each container's Unison state into the container -- see
+   "Relocating Unison state into the container" above.
+3. Check the old plaintext `~/.unison/vera-sync.prf` for `ignore = Path {...}`
+   lines. Unison writes one each time you press `I` (ignore this path) at a
+   reconciliation prompt, and each names a real path inside a container.
+   Relocation stops new ones landing there, because the append goes to the
+   in-container profile from then on, but it does not remove lines already
+   written. Moving them into the container's own profile and deleting them
+   from the plaintext copy is manual:
+
+   ```bash
+   grep -n '^ignore = Path' ~/.unison/vera-sync.prf
+   ```
+
+**On every responder:** the archives are the residue. A responder's Unison
+state is placed **by whichever machine initiates against it** -- the initiator
+passes the location on the Unison command line -- so a responder is protected
+exactly when every peer that syncs to it is relocated for that container. Its
+owner has no setting on the responder that enforces this today. Migrate the
+responder's archives as part of migrating each initiator that talks to it;
+until both sides are done, `vera sync` refuses the container and names the
+host, rather than letting one side start from an empty archive.
+
+**On a hub:** both of the above, once per peer relationship. A hub is usually
+the machine with the most residue, and often not the one you think of as at
+risk.
+
+### A worked hub example
+
+A laptop syncs to a desktop, and the desktop syncs on to an always-on mini:
+
+```
+laptop  --vera sync -r-->  desktop  --vera sync -r-->  mini
+(initiator)               (hub)                        (responder)
+```
+
+- **Laptop (initiator):** log, profile, `~/.vera-sync` cache, and archives
+  for the laptop-desktop pair. Needs `log = false`, relocation, and the
+  `ignore = Path` check.
+- **Desktop (hub):** responder archives for the laptop pair *and* initiator
+  log, profile, cache and archives for the desktop-mini pair. Needs
+  everything the laptop needs, and its laptop-pair archives only move when
+  the laptop is relocated, because the laptop is the one that places them.
+- **Mini (responder):** archives only -- no log, no profile, no cache. Needs
+  no logging change at all, but its archives move only when the desktop
+  relocates the desktop-mini pair.
+
+Measured on a real deployment of this shape before relocation, the hub held
+the largest archive footprint of the three, and the pure responder held
+archives and nothing else -- which is the point: securing only the laptop
+secures the least-affected machine.
+
+### What stays, by design
+
+- **Container files, mount points and mount symlinks** reveal container
+  *names*. That is the layout every command depends on; choose names that are
+  not topic-revealing if this matters to you.
+- **`~/.vera-sync/last-sync.*`** names containers and their peer. It is small
+  and diagnostic-only, and removing it would cost `vera diag sync` its
+  fidelity.
+- **`-d` directories** are plain directories, not containers, so their Unison
+  state stays in `~/.unison` (see "Extra directories" above).
+- **Operating-system caches** -- macOS QuickLook thumbnails, Spotlight, APFS
+  local snapshots, Time Machine -- can retain what you viewed or deleted from
+  a mounted container. They are outside vera's control. Local snapshots
+  typically hold deleted files for around 24 hours; whether a Time Machine
+  destination does is down to Time Machine's own retention.
+
 ## Behavior notes
 
 `vera sync` is deliberately conservative: when a layout is ambiguous or a
@@ -364,6 +780,22 @@ The cases you may hit:
   (a macOS duplicate-name suffix), `vera sync` hard-refuses rather than
   sync against a stale mount. Eject and remount cleanly, or run
   `vera unmount` first.
+- **`Fatal error: exception Sys_blocked_io` on `vera sync -r` (before
+  v2.2.0).** Before v2.2.0, a large change listing -- typically a
+  first sync, or after a backlog -- could kill `vera sync -r` mid-listing with
+  this error. The cause was ssh, not your data: OpenSSH switches a
+  non-terminal stderr to non-blocking mode, and on the old wiring that stderr
+  was the same pipe as Unison's output, so a fast burst of output failed
+  instead of waiting. `vera sync -r` now gives ssh a stderr of its own. If you
+  see the error on an older version, `vera sync -q` avoids it by suppressing
+  the listing.
+- **Half-migrated Unison state.** For a relocated container, `vera sync`
+  skips the container (`skipped: half-migrated state dir` or
+  `skipped: remote not relocated`) when its state directory holds no archive
+  while the old `~/.unison` location still does, on either side -- syncing
+  against an empty archive would resurrect deletions across the whole tree.
+  Finish the move in "Relocating Unison state into the container". `-X`
+  bypasses the remote half.
 - **Forced recovery is explicit.** `vera sync -F <side>` overwrites the
   losing side unconditionally and makes you type the winning-side keyword
   at a per-volume prompt; it cannot run under `-q`. Use it only after one

@@ -18,10 +18,40 @@ usage_main() {
 Usage: ${VERA_PROG:-$0} [-h|--help|--version] <subcommand> [args...]
 
 Subcommands:
-  sync   Inspect vera-sync's cached tuple and on-disk archive files,
-         per container, on local and (optionally) remote sides.
+  sync      Inspect vera-sync's cached tuple and on-disk archive files,
+            per container, on local and (optionally) remote sides.
+  profile   Report which baseline ignore patterns and preferences are
+            absent from each vera-sync.prf, and print the lines to add.
 
 Run '${VERA_PROG:-$0} <subcommand> --help' for subcommand-specific usage.
+EOF
+}
+
+usage_profile() {
+  cat <<EOF
+Usage: ${VERA_PROG:-$0} profile [-r] [<container>...]
+
+Compare each vera-sync managed profile against the baseline this version
+of vera-sync would seed, and report which baseline ignore patterns and
+which baseline preferences are absent, with the exact lines to add.
+
+Read-only: never writes to a profile, never creates a directory, never
+invokes unison or vera-sync. Exits 0 whether or not drift is found -- this
+is a diagnostic, not a gate, and nothing wires it into a sync preflight.
+
+Why it exists: vera-sync seeds a profile only when it is missing or empty
+and then preserves it byte-for-byte, so it can never update its own
+baseline on an install that already has a profile. Every baseline addition
+inherits that gap. This command is how you find out.
+
+Options:
+  -r          Report only profiles with drift; stay silent on the rest.
+  -h --help   Print this message.
+
+Examples:
+  ${VERA_PROG:-$0} profile                 # the seed template + every discovered container
+  ${VERA_PROG:-$0} profile personal        # one container
+  ${VERA_PROG:-$0} profile -r              # only what needs attention
 EOF
 }
 
@@ -65,7 +95,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.1"
+VERSION="v2.2.0"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -159,9 +189,28 @@ print_container_diag() {
   printf '  %-24s %s\n' "last_success_timestamp"  "$cached_ts"
   echo
 
+  # The state directory is per container when relocation is in
+  # effect, so the dir reported here is resolved the same way vera-sync
+  # resolves it -- by presence of the internal-sibling directory -- rather
+  # than from the global cascade, which would name the wrong directory.
   local local_unison_dir local_archives
-  local_unison_dir=$(find_unison_dir)
+  local state_dir="" relocated=false legacy_dir
+  legacy_dir=$(find_unison_dir)
+  if is_container_symlink "$name"; then
+    state_dir=$(container_state_dir "$name")
+    [ -d "$state_dir" ] && relocated=true
+  fi
+  if [ "$relocated" = true ]; then
+    local_unison_dir="$state_dir"
+  else
+    local_unison_dir="$legacy_dir"
+  fi
   echo "Local archives:"
+  if [ "$relocated" = true ]; then
+    printf '  %-24s %s\n' "placement" "relocated (in container, above the replica root)"
+  else
+    printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory)"
+  fi
   printf '  %-24s %s\n' "unison-dir" "$local_unison_dir"
   local_archives=$(list_archives_local "$local_unison_dir")
   local local_arX_present="" local_arX_paired_size="" local_arX_paired_mtime=""
@@ -182,8 +231,18 @@ print_container_diag() {
   echo
 
   local remote_unison_dir="" remote_archives=""
+  local remote_probe="" remote_state_ar="" remote_legacy_ar=""
   if [ -n "$host" ]; then
-    remote_unison_dir=$(find_unison_dir "$host")
+    if [ "$relocated" = true ]; then
+      remote_unison_dir=$(find_unison_dir "$host" --unison-expr "$(remote_state_dir_expr "$name")")
+      remote_probe=$(remote_state_probe "$host" "$name")
+      if [ -n "$remote_probe" ]; then
+        remote_state_ar=$(echo "$remote_probe" | awk '{print $2}')
+        remote_legacy_ar=$(echo "$remote_probe" | awk '{print $3}')
+      fi
+    else
+      remote_unison_dir=$(find_unison_dir "$host")
+    fi
     echo "Remote archives (ssh $host):"
     if [ -z "$remote_unison_dir" ]; then
       echo "  (ssh to $host failed -- cannot resolve remote unison-dir)"
@@ -213,6 +272,18 @@ print_container_diag() {
 
   echo "Findings:"
   local any_finding=false
+  # The sync-side half-migration guard, reported rather than enforced: `vera diag sync` is
+  # read-only, so it names the condition that would make `vera sync` refuse.
+  if [ "$relocated" = true ] && [ "$(archive_count "$state_dir")" -eq 0 ] \
+     && [ "$(archive_count "$legacy_dir")" -gt 0 ]; then
+    echo "  - half-finished relocation: '$state_dir' exists but holds no ar*, while '$legacy_dir' still holds $(archive_count "$legacy_dir"). vera-sync will refuse this container until the archives are moved."
+    any_finding=true
+  fi
+  if [ "$relocated" = true ] && [ -n "$remote_state_ar" ] \
+     && [ "$remote_state_ar" -eq 0 ] && [ "${remote_legacy_ar:-0}" -gt 0 ]; then
+    echo "  - responder not relocated: this side is relocated but $host holds $remote_legacy_ar archive(s) in its own unison directory and none in the container. vera-sync will refuse this container until $host is relocated too."
+    any_finding=true
+  fi
   if [ -n "$cached_local_hash" ] && [ -z "$local_arX_present" ]; then
     echo "  - cached local_archive_hash is '$cached_local_hash' but no ar$cached_local_hash file exists locally."
     any_finding=true
@@ -263,6 +334,272 @@ discover_cached_containers() {
   done
 }
 
+# ---------------------------------------------------------------------------
+# `profile` subcommand -- baseline drift reporter.
+#
+# ensure_unison_profile seeds a profile only when it is missing or empty and
+# preserves any non-empty profile byte-for-byte. So vera-sync
+# structurally cannot update its own baseline on an install that already has
+# a profile, and EVERY baseline addition inherits that delivery gap -- the baseline's
+# `.worktrees` already did. This subcommand makes the drift discoverable.
+# Making it deliverable is future work; the two are complementary.
+#
+# Read-only on purpose. The mutating alternatives were both rejected: an
+# install-time overwrite violates the byte-for-byte promise and cannot reach
+# profiles inside unmounted containers, and a sync-time reconcile makes every
+# sync a writer of a file the operator is told to edit and unison itself
+# appends to via the `I`-key.
+# ---------------------------------------------------------------------------
+
+# Normalize a profile stream to one `key=value` line per assignment.
+#
+# Comparison cannot be byte-exact: the reference deployment's profile has its
+# first 14 lines space-padded to exactly 132 columns by some external rewrite
+# while the hand-added lines below are natural length. Normalizing surrounding
+# whitespace is also what unison itself does to values.
+#
+# The one equivalence applied beyond whitespace is stripping a comma-free
+# `{...}` wrapper, because a single-element alternation is measured identical
+# to the bare form (`Name {.venv*}` == `Name .venv*`). That is a measured
+# identity, NOT subsumption reasoning -- this deliberately does not try to
+# decide whether a hand-written `Name {.venv,.venv2}` covers the baseline's
+# `Name .venv*`. A false "missing" is a message the operator can see and
+# dismiss; a false "present" would hide a real leak, so the bias is one-way.
+normalize_profile_stream() {
+  awk '
+    {
+      sub(/\r$/, "")
+      line = $0
+      gsub(/^[ \t]+/, "", line)
+      gsub(/[ \t]+$/, "", line)
+      if (line == "" || line ~ /^#/) next
+      eq = index(line, "=")
+      if (eq == 0) next
+      key = substr(line, 1, eq - 1)
+      val = substr(line, eq + 1)
+      gsub(/^[ \t]+/, "", key); gsub(/[ \t]+$/, "", key)
+      gsub(/^[ \t]+/, "", val); gsub(/[ \t]+$/, "", val)
+      gsub(/[ \t]+/, " ", val)
+      n = split(val, parts, " ")
+      if (n > 0 && parts[n] ~ /^\{[^,{}]*\}$/) {
+        parts[n] = substr(parts[n], 2, length(parts[n]) - 2)
+        val = parts[1]
+        for (i = 2; i <= n; i++) val = val " " parts[i]
+      }
+      print tolower(key) "=" val
+    }
+  '
+}
+
+# Echo the effective (last-assignment-wins) value of a scalar pref in a
+# normalized stream. Echoes nothing when the key is never assigned.
+#
+# Prefs need the LAST assignment rather than set membership, because unison
+# resolves scalar preferences last-assignment-wins. Treating them as a set
+# would report `log = false` as present on a profile whose later `log = true`
+# actually wins -- exactly the false "present" this command must not produce.
+# `ignore` directives are the opposite: they accumulate and are
+# order-independent (measured), so for those set membership IS the semantics.
+effective_pref_value() {
+  local normalized="$1"
+  local key="$2"
+  awk -v k="$key" '
+    { i = index($0, "="); if (substr($0, 1, i - 1) == k) { v = substr($0, i + 1); seen = 1 } }
+    END { if (seen) print v }
+  ' <<< "$normalized"
+}
+
+# Report one profile: writes the human-readable report to stdout and returns
+# 0 when the profile carries the full baseline, 1 when anything is absent.
+# The caller captures stdout and decides whether to print it (-r).
+#
+# $1 = profile path, $2 = label for the heading.
+report_one_profile() {
+  local profile_file="$1"
+  local label="$2"
+  local normalized missing_ignores=() missing_prefs=()
+
+  normalized=$(normalize_profile_stream < "$profile_file")
+
+  # ignore directives: set membership, order-independent.
+  local baseline_line norm_line
+  while IFS= read -r baseline_line; do
+    [ -n "$baseline_line" ] || continue
+    norm_line=$(normalize_profile_stream <<< "$baseline_line")
+    if ! grep -qxF -- "$norm_line" <<< "$normalized"; then
+      missing_ignores+=("$baseline_line")
+    fi
+  done < <(baseline_ignores)
+
+  # scalar prefs: effective value must match, not merely appear.
+  local key want have
+  while IFS= read -r baseline_line; do
+    [ -n "$baseline_line" ] || continue
+    norm_line=$(normalize_profile_stream <<< "$baseline_line")
+    key="${norm_line%%=*}"
+    want="${norm_line#*=}"
+    have=$(effective_pref_value "$normalized" "$key")
+    if [ "$have" != "$want" ]; then
+      missing_prefs+=("$baseline_line")
+    fi
+  done < <(baseline_prefs)
+
+  echo "$label"
+  echo "  $profile_file"
+  if [ ${#missing_prefs[@]} -eq 0 ] && [ ${#missing_ignores[@]} -eq 0 ]; then
+    echo "  carries the full current baseline."
+    return 0
+  fi
+
+  if [ ${#missing_prefs[@]} -gt 0 ]; then
+    echo "  Baseline preferences absent or overridden (${#missing_prefs[@]}):"
+    printf '    %s\n' "${missing_prefs[@]}"
+  fi
+  if [ ${#missing_ignores[@]} -gt 0 ]; then
+    echo "  Baseline ignore patterns absent (${#missing_ignores[@]}):"
+    printf '    %s\n' "${missing_ignores[@]}"
+  fi
+  echo "  Add the lines above to this profile by hand -- vera-sync will not"
+  echo "  rewrite a profile it did not seed."
+  return 1
+}
+
+# container_profile_path, container_state_dir and is_container_symlink live in
+# lib/common.sh: the derivation is shared with sync_volumes.sh, which
+# resolves the same state directory to relocate unison's archives into it. The
+# symlink gate is load-bearing in both -- see the comments there.
+
+# Names that are definitely containers: currently mounted, or present as a
+# container file in $HOME/volume. Used to tell a container apart from a `-d`
+# additional directory, which must not be given a derived profile path.
+#
+# Deciding this from the symlink alone would be wrong in both directions: a
+# mounted container whose symlink is missing would be called an additional
+# directory, and the distinction is what keeps the plaintext ~/.unison from
+# being attributed to a container.
+container_name_set() {
+  {
+    discover_local_containers
+    # Basename FIRST, then strip the extension -- the same order
+    # mount_veracrypt.sh uses. Reversing it strips at the last dot anywhere
+    # in the path, so any dot in a parent directory name mangles the result.
+    local f base
+    for f in "$HOME"/volume/*; do
+      [ -f "$f" ] || continue
+      base=$(basename "$f")
+      echo "${base%.*}"
+    done
+  } | sed '/^$/d' | sort -u
+}
+
+# Enumerate every name worth reporting on: the containers above plus anything
+# with a cached tuple (which picks up `-d` additional directories). The union
+# matters because an unmounted container must be named as unreadable rather
+# than omitted -- silence would read as a clean bill of health.
+discover_profile_containers() {
+  {
+    container_name_set
+    discover_cached_containers
+  } | sed '/^$/d' | sort -u
+}
+
+cmd_profile() {
+  local only_drift=false
+  local names=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      -h|--help) usage_profile; exit 0 ;;
+      -r) only_drift=true; shift ;;
+      -*) echo "Error: unknown option '$1'" >&2; usage_profile >&2; exit 2 ;;
+      *) names+=("$1"); shift ;;
+    esac
+  done
+
+  if [ ${#names[@]} -eq 0 ]; then
+    while IFS= read -r n; do
+      [ -n "$n" ] && names+=("$n")
+    done < <(discover_profile_containers)
+  fi
+
+  local drift_count=0
+  local report drifted
+
+  # The global profile. Under option B this is demoted to a seed template --
+  # it is what a container's profile is seeded FROM when non-empty -- so a
+  # stale baseline here propagates into every container seeded afterward.
+  # Resolved without --create: this command must not bring a directory into
+  # existence as a side effect of being run.
+  local global_dir global_profile
+  global_dir=$(find_unison_dir)
+  global_profile="$global_dir/vera-sync.prf"
+  if [ -f "$global_profile" ] && [ -s "$global_profile" ]; then
+    drifted=false
+    report=$(report_one_profile "$global_profile" \
+      "Seed template (global; seeds each container's profile when non-empty)") \
+      || drifted=true
+    [ "$drifted" = true ] && drift_count=$((drift_count + 1))
+    if [ "$drifted" = true ] || [ "$only_drift" = false ]; then
+      printf '%s\n\n' "$report"
+    fi
+  else
+    printf 'Seed template (global)\n  %s\n  not seeded yet -- vera-sync will write the current baseline on its next run.\n\n' \
+      "$global_profile"
+  fi
+
+  if [ ${#names[@]} -eq 0 ]; then
+    echo "No containers discovered (none mounted, none cached, none in \$HOME/volume)."
+    echo "Pass container names explicitly to inspect their profiles."
+    exit 0
+  fi
+
+  local known_containers
+  known_containers=$(container_name_set)
+
+  local n p
+  for n in "${names[@]}"; do
+    p=$(container_profile_path "$n")
+    # Not the project's symlink layout, so it has no in-container state
+    # directory to hold a profile. Say that, rather than deriving a path that
+    # would resolve back to the plaintext global directory.
+    if ! is_container_symlink "$n"; then
+      if grep -qxF -- "$n" <<< "$known_containers"; then
+        printf "Container '%s'\n  UNREADABLE -- '%s' is not a mount symlink, so this container has no\n  reachable state directory. Mount it and re-run; this is not a clean result.\n\n" \
+          "$n" "$HOME/$n"
+      else
+        printf "Additional directory '%s'\n  no in-container profile -- '%s' is not a container mount symlink, so it has\n  no encrypted state directory of its own. It syncs under the seed template's\n  baseline reported above.\n\n" \
+          "$n" "$HOME/$n"
+      fi
+      continue
+    fi
+    # Follows the mount symlink. An unmounted container leaves this
+    # unreachable, and that is reported by name -- never as clean.
+    if [ ! -d "$HOME/$n/" ]; then
+      printf "Container '%s'\n  %s\n  UNREADABLE -- '%s' does not resolve to a directory (container not mounted).\n  Mount it and re-run; this is not a clean result.\n\n" \
+        "$n" "$p" "$HOME/$n"
+      continue
+    fi
+    if [ ! -f "$p" ] || [ ! -s "$p" ]; then
+      printf "Container '%s'\n  %s\n  not seeded yet -- vera-sync will seed it from the global template, or from\n  the current baseline if that template is empty.\n\n" \
+        "$n" "$p"
+      continue
+    fi
+    drifted=false
+    report=$(report_one_profile "$p" "Container '$n'") || drifted=true
+    [ "$drifted" = true ] && drift_count=$((drift_count + 1))
+    if [ "$drifted" = true ] || [ "$only_drift" = false ]; then
+      printf '%s\n\n' "$report"
+    fi
+  done
+
+  if [ "$drift_count" -eq 0 ]; then
+    echo "No baseline drift found."
+  else
+    echo "$drift_count profile(s) are missing baseline entries. Nothing was modified."
+  fi
+  # Diagnostic, not a gate: exit 0 either way.
+  exit 0
+}
+
 cmd_sync() {
   local host=""
   local all=false
@@ -311,5 +648,6 @@ cmd_sync() {
 case "${1:-}" in
   -h|--help|"") usage_main; exit 0 ;;
   sync) shift; cmd_sync "$@" ;;
+  profile) shift; cmd_profile "$@" ;;
   *) echo "Error: unknown subcommand '$1'" >&2; usage_main >&2; exit 2 ;;
 esac

@@ -64,7 +64,7 @@ source_library() {
 # Source libraries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.1.1"
+VERSION="v2.2.0"
 
 usage() {
   cat <<EOF
@@ -397,7 +397,8 @@ chmod +x "$TEST_BIN/veracrypt"
 
 # --- Synthetic dataset (the ONLY sync source) -------------------------------
 SRC="$TEST_HOME/smoketest"
-mkdir -p "$SRC/nested" "$SRC/.worktrees" "$SRC/.svn"
+mkdir -p "$SRC/nested" "$SRC/.worktrees" "$SRC/.svn" \
+         "$SRC/.venv-dev" "$SRC/node_modules" "$SRC/__pycache__" "$SRC/proj/.git"
 printf 'vera-selftest payload\n' > "$SRC/keep.txt"
 printf 'nested payload\n'        > "$SRC/nested/keep2.txt"
 printf 'per-machine junk\n'      > "$SRC/.worktrees/junk.txt"
@@ -405,6 +406,16 @@ printf '\0\0\0'                  > "$SRC/.DS_Store"
 printf 'resource fork\n'         > "$SRC/._hidden"
 printf 'unison log line\n'       > "$SRC/unison.log"
 printf 'svn meta\n'              > "$SRC/.svn/entries"
+# Later baseline additions. These assert the shipped baseline, so
+# they are the post-install evidence that a release which CHANGED the
+# baseline actually delivered it -- the one thing an install can check that
+# a source-tree test cannot.
+printf 'hardcoded interpreter path\n' > "$SRC/.venv-dev/pyvenv.cfg"
+printf 'dependency tree\n'            > "$SRC/node_modules/pkg.json"
+printf 'cached bytecode\n'            > "$SRC/__pycache__/m.cpython-313.pyc"
+printf 'loose legacy bytecode\n'      > "$SRC/proj/legacy.pyc"
+printf 'repo metadata\n'              > "$SRC/proj/.git/config"
+printf 'tracked source\n'             > "$SRC/proj/src.py"
 
 # --- Throwaway disk image as the "SSD" --------------------------------------
 if ! hdiutil create -size 50m -fs APFS -volname "$VOL" -quiet "$DMG"; then
@@ -465,6 +476,19 @@ check_absent "$DEST/.DS_Store"   ".DS_Store"
 check_absent "$DEST/._hidden"    "._hidden  (Name ._*)"
 check_absent "$DEST/unison.log"  "unison.log"
 check_absent "$DEST/.svn"        ".svn/"
+check_absent "$DEST/.venv-dev"   ".venv-dev/  (Name .venv*)"
+check_absent "$DEST/node_modules" "node_modules/"
+check_absent "$DEST/__pycache__" "__pycache__/"
+check_absent "$DEST/proj/legacy.pyc" "proj/legacy.pyc  (Name *.pyc)"
+check_absent "$DEST/proj/.git"   "proj/.git/  (.git floor)"
+# The working tree still transfers, which is the .git floor's documented first limit:
+# ignoring .git prevents object-store corruption, not the row-2 hazard.
+check_present "$DEST/proj/src.py" "proj/src.py  (working tree still syncs -- .git floor limit 1)"
+
+# Logging off by default. The log is written by the INITIATING side
+# into its own unison dir, so this checks the harness's unison dir rather
+# than the destination.
+check_absent "$UNISON_DIR/unison.log" "no unison.log written  (log = false)"
 
 echo
 if [ "$fails" -eq 0 ]; then
