@@ -91,7 +91,7 @@ GITHUB_REPO := $(shell git remote get-url github 2>/dev/null | sed -E 's|^[^@/]+
 GITHUB_PUBLISHER_TAP := $(shell publish-config github.publisher_tap 2>/dev/null)
 PUBLIC_TARGET        := $(or $(GITHUB_PUBLISHER_TAP),$(filter github,$(BACKEND) $(PROMOTE_PRODUCTION)))
 
-# Source files staged into the tarball. The build: step inlines the six
+# Source files staged into the tarball. The build: step inlines the seven
 # implementation scripts into $(LIBEXECDIR) and stages the dispatcher +
 # shims into $(BINDIR); $(TARBALL): build below ensures they exist before
 # the recipe copies them in.
@@ -383,10 +383,12 @@ verify-publish:
 
 # --- Preserved targets (pre-schema-1) ---
 
-# The six implementation scripts are inlined into
+# The seven implementation scripts are inlined into
 # $(LIBEXECDIR) under bare subcommand names; $(BINDIR) carries the vera
 # dispatcher plus the six vera-* shims (copied verbatim -- neither
 # sources lib/common.sh, so no inline-lib pass is needed for them).
+# migrate-state has no vera-* shim: the shims exist only for names
+# that predate the v2.0.0 dispatcher.
 build: stamp
 	@mkdir -p $(BINDIR) $(LIBEXECDIR)
 	scripts/inline-lib bin/create_veracrypt.sh   lib/common.sh > $(LIBEXECDIR)/create
@@ -395,9 +397,10 @@ build: stamp
 	scripts/inline-lib bin/sync_volumes.sh       lib/common.sh > $(LIBEXECDIR)/sync
 	scripts/inline-lib bin/vera_diag.sh          lib/common.sh > $(LIBEXECDIR)/diag
 	scripts/inline-lib bin/selftest_veracrypt.sh lib/common.sh > $(LIBEXECDIR)/selftest
+	scripts/inline-lib bin/migrate_state.sh      lib/common.sh > $(LIBEXECDIR)/migrate-state
 	cp bin/ssh_private_stderr.sh $(LIBEXECDIR)/ssh-private-stderr
 	cp bin/vera bin/vera-create bin/vera-mount bin/vera-unmount bin/vera-sync bin/vera-diag bin/vera-selftest $(BINDIR)/
-	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
+	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/migrate-state $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
 
 $(TEST_ENV):
 	echo "#!/bin/bash" > $(TEST_ENV)

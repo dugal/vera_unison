@@ -95,7 +95,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.2.0"
+VERSION="v2.3.0"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -189,16 +189,21 @@ print_container_diag() {
   printf '  %-24s %s\n' "last_success_timestamp"  "$cached_ts"
   echo
 
-  # The state directory is per container when relocation is in
-  # effect, so the dir reported here is resolved the same way vera-sync
-  # resolves it -- by presence of the internal-sibling directory -- rather
-  # than from the global cascade, which would name the wrong directory.
+  # The state directory is per container when relocation is
+  # in effect, so the dir reported here is resolved by the same rule vera-sync
+  # acts on (container_state_relocated) rather than from the global cascade,
+  # which would name the wrong directory. Since `vera mount` creates the state
+  # directory for every container, existence alone is not "relocated" -- an
+  # archive inside it is. This is Stage C's evidence, so it must mean what
+  # the sync does.
   local local_unison_dir local_archives
   local state_dir="" relocated=false legacy_dir
   legacy_dir=$(find_unison_dir)
+  local is_container=false
   if is_container_symlink "$name"; then
+    is_container=true
     state_dir=$(container_state_dir "$name")
-    [ -d "$state_dir" ] && relocated=true
+    container_state_relocated "$name" && relocated=true
   fi
   if [ "$relocated" = true ]; then
     local_unison_dir="$state_dir"
@@ -206,10 +211,16 @@ print_container_diag() {
     local_unison_dir="$legacy_dir"
   fi
   echo "Local archives:"
-  if [ "$relocated" = true ]; then
+  if [ "$is_container" = true ] && migration_in_progress "$name"; then
+    printf '  %-24s %s\n' "placement" "migration in progress -- interrupted 'vera migrate-state'; vera sync skips this container until a re-run finishes it"
+  elif [ "$relocated" = true ]; then
     printf '  %-24s %s\n' "placement" "relocated (in container, above the replica root)"
   else
-    printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory)"
+    if [ "$is_container" = true ]; then
+      printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- not migrated; run 'vera migrate-state'"
+    else
+      printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory)"
+    fi
   fi
   printf '  %-24s %s\n' "unison-dir" "$local_unison_dir"
   local_archives=$(list_archives_local "$local_unison_dir")
@@ -231,15 +242,22 @@ print_container_diag() {
   echo
 
   local remote_unison_dir="" remote_archives=""
-  local remote_probe="" remote_state_ar="" remote_legacy_ar=""
+  local remote_probe="" remote_relocated="" prc=0
   if [ -n "$host" ]; then
-    if [ "$relocated" = true ]; then
-      remote_unison_dir=$(find_unison_dir "$host" --unison-expr "$(remote_state_dir_expr "$name")")
+    # The peer's placement is decided per side, by the same rule
+    # vera-sync applies (peer_state_relocated), not copied from this side.
+    if [ "$is_container" = true ]; then
       remote_probe=$(remote_state_probe "$host" "$name")
-      if [ -n "$remote_probe" ]; then
-        remote_state_ar=$(echo "$remote_probe" | awk '{print $2}')
-        remote_legacy_ar=$(echo "$remote_probe" | awk '{print $3}')
-      fi
+      peer_state_relocated "$name" "$remote_probe" || prc=$?
+      case "$prc" in
+        0) remote_relocated=true ;;
+        1) remote_relocated=false ;;
+        3) remote_relocated=migrating ;;
+        *) remote_relocated=unknown ;;
+      esac
+    fi
+    if [ "$remote_relocated" = true ]; then
+      remote_unison_dir=$(find_unison_dir "$host" --unison-expr "$(remote_state_dir_expr "$name")")
     else
       remote_unison_dir=$(find_unison_dir "$host")
     fi
@@ -249,6 +267,12 @@ print_container_diag() {
       echo
       host=""
     else
+      case "$remote_relocated" in
+        true)    printf '  %-24s %s\n' "placement" "relocated (in container, above the replica root)" ;;
+        false)   printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- not migrated; run 'vera migrate-state' on $host" ;;
+        unknown) printf '  %-24s %s\n' "placement" "unknown (state probe unreadable; vera sync will skip this container)" ;;
+        migrating) printf '  %-24s %s\n' "placement" "migration in progress on $host -- interrupted 'vera migrate-state'; vera sync skips this container" ;;
+      esac
       printf '  %-24s %s\n' "unison-dir" "$remote_unison_dir"
       remote_archives=$(list_archives_remote "$host" "$remote_unison_dir")
       if [ -z "$remote_archives" ]; then
@@ -272,16 +296,18 @@ print_container_diag() {
 
   echo "Findings:"
   local any_finding=false
-  # The sync-side half-migration guard, reported rather than enforced: `vera diag sync` is
-  # read-only, so it names the condition that would make `vera sync` refuse.
-  if [ "$relocated" = true ] && [ "$(archive_count "$state_dir")" -eq 0 ] \
-     && [ "$(archive_count "$legacy_dir")" -gt 0 ]; then
-    echo "  - half-finished relocation: '$state_dir' exists but holds no ar*, while '$legacy_dir' still holds $(archive_count "$legacy_dir"). vera-sync will refuse this container until the archives are moved."
+  # Per-side placement, reported rather than acted on: `vera diag
+  # sync` is read-only, so it names the side vera-sync will warn about.
+  if [ "$is_container" = true ] && [ "$relocated" = false ]; then
+    echo "  - not migrated on this node: vera sync uses '$legacy_dir' for this container and warns. Run 'vera migrate-state' here."
     any_finding=true
   fi
-  if [ "$relocated" = true ] && [ -n "$remote_state_ar" ] \
-     && [ "$remote_state_ar" -eq 0 ] && [ "${remote_legacy_ar:-0}" -gt 0 ]; then
-    echo "  - responder not relocated: this side is relocated but $host holds $remote_legacy_ar archive(s) in its own unison directory and none in the container. vera-sync will refuse this container until $host is relocated too."
+  if [ -n "$host" ] && [ "$remote_relocated" = false ]; then
+    echo "  - not migrated on $host: vera sync leaves $host on its own unison directory for this container and warns. Run 'vera migrate-state' on $host."
+    any_finding=true
+  fi
+  if [ -n "$host" ] && [ "$remote_relocated" = unknown ]; then
+    echo "  - could not read $host's unison state for this container; vera sync will skip it until the probe succeeds."
     any_finding=true
   fi
   if [ -n "$cached_local_hash" ] && [ -z "$local_arX_present" ]; then

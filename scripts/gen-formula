@@ -34,7 +34,7 @@ class VeraUnison < Formula
 
   def install
     # `vera` dispatcher + vera-* compatibility shims on PATH;
-    # the six inlined implementation scripts live in libexec/ and are exec'd
+    # the seven inlined implementation scripts live in libexec/ and are exec'd
     # by the dispatcher (bin/../libexec resolution).
     bin.install "vera"
     bin.install Dir["vera-*"]

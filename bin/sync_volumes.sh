@@ -106,34 +106,38 @@ ensure_unison_profile() {
   fi
 }
 
-# Decide which unison state directory this repo syncs with, and refuse the
-# half-migrated case.
+# Decide which unison state directory this repo syncs with (per-side
+# placement).
 #
-# Adoption is by PRESENCE, not by a flag or a global switch: a container whose
-# internal-sibling state directory holds at least one ar* is relocated; one
-# whose state directory does not exist is not, and behaves exactly as before.
-# So migration is per container, needs no coordination with other containers,
-# and nothing changes for an install that has not migrated. There is also no
-# "forgot the flag" class, which would re-fingerprint from an emptied
-# ~/.unison -- footgun 1 -- on a single omission.
+# Adoption is by CONTENT, not by a flag: a container whose internal-sibling
+# state directory holds at least one ar* is relocated. Since v2.3.0
+# `vera mount` creates that directory for every container it mounts, so its
+# mere existence no longer signals intent -- the archive inside it does.
 #
-# Q4's MANDATORY guard lives here. `find_unison_dir --create` does mkdir -p
-# and ensure_unison_profile runs on every sync, so flipping the configuration
-# before moving the bytes otherwise yields an empty state directory that
-# passes every other check and silently re-fingerprints the whole tree. The
-# guard is coarse on purpose -- it asks "does any ar* live here" rather than
-# "does THIS pair's archive live here" -- so it needs no archive hash and no
-# connection. The first-sync discriminator is the cached canonical tuple: with no
-# cache there is no prior archive for this pair anywhere, so a container
-# created by `vera create` (which makes .unison) is correct by construction
-# rather than refused.
+# The v2.2.0 half-migration REFUSAL is now a fallback: an empty state
+# directory, with a prior sync on record (the cached canonical tuple) and
+# archives still in ~/.unison, syncs against ~/.unison exactly as it did
+# before relocation, and the container is reported as needing
+# `vera migrate-state`. Falling back is as safe as refusing against the
+# hazard the guard existed for -- syncing against an EMPTY archive set, which
+# re-fingerprints and resurrects deletions (footgun 1) -- because the
+# archives being used are the ones that exist. Stage D (v3.0.0) turns every
+# un-migrated side back into a refusal, once Stage C has migrated every node.
 #
-# Sets REPO_UNISON_DIR, REPO_RELOCATED, REPO_SERVERCMD. Returns 1 to skip.
+# The first-sync discriminator is unchanged: with no cached tuple there is no
+# prior archive for this pair anywhere, so a container whose state directory
+# exists is relocated by construction rather than sent to ~/.unison.
+#
+# Sets REPO_UNISON_DIR, REPO_RELOCATED, REPO_IS_CONTAINER, REPO_SERVERCMD
+# (always empty here; the remote half is decided by resolve_remote_state) and
+# resets REPO_LAGGING. Always returns 0.
 resolve_repo_state() {
   local dir_name="$1" is_additional="$2"
   REPO_UNISON_DIR=""
   REPO_RELOCATED=false
+  REPO_IS_CONTAINER=false
   REPO_SERVERCMD=""
+  REPO_LAGGING=()
 
   # `-d` plain directories have no container to host state, and the
   # derivation FAILS OPEN for them: `..` is resolved after the symlink, so for
@@ -141,73 +145,136 @@ resolve_repo_state() {
   # while reporting itself as relocated (measured on `-d home`). Gate on the
   # symlink, which is what makes the derivation land inside a container. The
   # policy is therefore per root rather than global, and that is stated in the
-  # README rather than left to be discovered.
+  # README rather than left to be discovered. `-d` is permanently exempt from
+  # migration, so it is never reported as lagging.
   if [ "$is_additional" = true ] || ! is_container_symlink "$dir_name" "$HOME_DIR"; then
     REPO_UNISON_DIR=$(find_unison_dir --create)
     return 0
   fi
+  REPO_IS_CONTAINER=true
 
-  local state_dir legacy_dir state_ar legacy_ar
-  state_dir=$(container_state_dir "$dir_name" "$HOME_DIR")
-  legacy_dir=$(find_unison_dir)
-
-  # Never --create the state directory. Its absence means "not migrated", and
-  # creating it is the operator's signal that they intend to relocate. It is
-  # also what makes the unmounted case fail closed: with the container
-  # unmounted $HOME/<name> is a dangling symlink, so the path yields ENOENT
-  # rather than a freshly created plaintext directory.
-  if [ ! -d "$state_dir" ]; then
+  if ! container_state_relocated "$dir_name" "$HOME_DIR"; then
     REPO_UNISON_DIR=$(find_unison_dir --create)
+    REPO_LAGGING+=("local")
     return 0
   fi
 
-  state_ar=$(archive_count "$state_dir")
-  legacy_ar=$(archive_count "$legacy_dir")
-
-  if [ "$state_ar" -eq 0 ] && [ "$legacy_ar" -gt 0 ] \
-     && [ -f "$(vera_sync_cache_file "$dir_name")" ]; then
-    warn_msg "Refusing to sync '$dir_name': state directory '$state_dir' exists but holds no archives, while '$legacy_dir' still holds $legacy_ar."
-    warn_msg "That is a half-finished relocation. Syncing now would re-fingerprint the whole tree from an empty archive directory, which can resurrect deleted files and raise conflicts across every path."
-    warn_msg "Move this container's archives into the state directory (see 'Relocating unison state' in the README; 'unison -showarchive' names the exact ar* files for a pair), or remove '$state_dir' to keep using '$legacy_dir'."
-    record_outcome "$dir_name" "skipped: half-migrated state dir"
-    return 1
-  fi
-
+  # Never --create the state directory: that is `vera mount`'s and
+  # `vera migrate-state`'s job. container_state_relocated requires it to
+  # exist, which also keeps the unmounted case failing closed -- with the
+  # container unmounted $HOME/<name> is a dangling symlink, so the path is
+  # ENOENT rather than a freshly created plaintext directory.
   REPO_RELOCATED=true
-  REPO_UNISON_DIR="$state_dir"
-  REPO_SERVERCMD=$(remote_servercmd_for_container "$dir_name")
+  REPO_UNISON_DIR=$(container_state_dir "$dir_name" "$HOME_DIR")
   return 0
 }
 
-# Responder-side half of the migration guard.
+# Remote half of per-side placement (introduced in v2.2.0, reworked in
+# v2.3.0).
 #
-# The initiator dictates the responder's $UNISON, so on the first relocated
-# run the responder writes into its own container while its old archives stay
-# in its ~/.unison -- footgun 1 from the other end, and the initiator-side
-# guard cannot see it. One ssh round trip answers it: the existing remote
-# preflights already establish that the container is mounted there, so by the
-# time this runs the peer's state directory is reachable.
+# Each side of a pair keeps its own archive and finds it through its own
+# $UNISON, so the two sides need not agree. The initiator dictates the
+# responder's $UNISON (-servercmd) only when the peer's state directory
+# already holds an archive -- or on a first sync, where the peer is relocated
+# by construction just as the local side is. Otherwise the peer keeps its
+# default unison directory and is reported as lagging. Deciding this per
+# side, rather than copying the local decision, closes a hole v2.2.0 had:
+# with the initiator un-migrated and the peer migrated, nothing was dictated,
+# so the peer re-fingerprinted from an emptied ~/.unison (footgun 1 from the
+# responder side) and no guard looked.
 #
-# Returns 1 to skip the repo.
-check_remote_state_migrated() {
+# A failed probe means the peer's archive location is unknown. Guessing
+# ~/.unison reopens that hole whenever the peer has migrated, so the
+# container is skipped instead.
+#
+# -X ("the peer does not run veracrypt") bypasses the probe like every other
+# remote check, and keeps the v2.2.0 rule: dictate iff this side is
+# relocated.
+#
+# An interrupted migration on the peer (probe field 4) skips the container,
+# for the same reason the local guard does.
+#
+# Sets REPO_SERVERCMD and REPO_REMOTE_DICTATED; appends the host to
+# REPO_LAGGING when the peer is not migrated. Returns 1 to skip the repo.
+resolve_remote_state() {
   local dir_name="$1" host="$2"
-  local probe ex sc lc
-  probe=$(remote_state_probe "$host" "$dir_name")
-  if [ -z "$probe" ]; then
-    warn_msg "Could not probe remote unison state for '$dir_name' on $host; proceeding."
+  REPO_REMOTE_DICTATED=false
+  if [ "$SKIP_REMOTE_MOUNT_CHECK" = true ]; then
+    if [ "$REPO_RELOCATED" = true ]; then
+      REPO_SERVERCMD=$(remote_servercmd_for_container "$dir_name")
+      REPO_REMOTE_DICTATED=true
+    fi
     return 0
   fi
-  read -r ex sc lc <<< "$probe"
-  if [ "${sc:-0}" -eq 0 ] && [ "${lc:-0}" -gt 0 ]; then
-    warn_msg "Refusing to sync '$dir_name': this side is relocated but $host still holds $lc archive(s) in its own unison directory and none in the container."
-    warn_msg "The relocation is dictated to the responder, so syncing now would re-fingerprint on $host from an empty archive directory. Relocate on $host too (the procedure is per node across a topology), or remove this side's state directory."
-    record_outcome "$dir_name" "skipped: remote not relocated"
-    return 1
-  fi
-  if [ "${ex:-0}" -eq 0 ]; then
-    info_msg "Remote '$host' has no state directory for '$dir_name' yet; unison will create it inside the container on this run."
-  fi
+
+  local probe rc=0 ex
+  probe=$(remote_state_probe "$host" "$dir_name")
+  peer_state_relocated "$dir_name" "$probe" || rc=$?
+  case "$rc" in
+    0)
+      REPO_SERVERCMD=$(remote_servercmd_for_container "$dir_name")
+      REPO_REMOTE_DICTATED=true
+      read -r ex _ <<< "$probe"
+      if [ "$ex" -eq 0 ]; then
+        info_msg "Remote '$host' has no state directory for '$dir_name' yet; unison will create it inside the container on this run."
+      fi ;;
+    1)
+      REPO_LAGGING+=("$host") ;;
+    3)
+      warn_msg "Skipping '$dir_name': an interrupted 'vera migrate-state' on $host left its staging directory behind."
+      warn_msg "Re-run 'vera migrate-state -c $dir_name' on $host to finish the move, then sync again."
+      record_outcome "$dir_name" "skipped: remote migration in progress"
+      ANY_FAILED=true
+      return 1 ;;
+    *)
+      warn_msg "Skipping '$dir_name': could not probe where $host keeps its unison archives for it."
+      warn_msg "Syncing without knowing would risk pointing $host at an empty archive directory. Check ssh to $host and re-run."
+      record_outcome "$dir_name" "skipped: remote state probe failed"
+      ANY_FAILED=true
+      return 1 ;;
+  esac
   return 0
+}
+
+# Warn about a container that is not migrated on one or both sides, at the
+# top of its sync, and offer to skip it. Default is
+# to proceed: migration is not required before Stage D. No prompt when stdin
+# is not a terminal, under -i (whose own prompt carries the question), or
+# under -F (whose keyword confirmation is the one prompt).
+#
+# Returns 1 when the operator chose to skip.
+offer_migration_skip() {
+  local dir_name="$1" sides
+  [ ${#REPO_LAGGING[@]} -gt 0 ] || return 0
+  sides=$(lagging_sides)
+  warn_msg "'$dir_name' is not migrated on: $sides. Syncing against the plaintext unison directory there."
+  warn_msg "Run 'vera migrate-state' on each listed node to move its archives into the container."
+  if [ "$INTERACTIVE_MODE" = true ] || [ -n "$FORCE_SIDE" ] || [ ! -t 0 ]; then
+    return 0
+  fi
+  local ans
+  read -r -p "Skip '$dir_name' until it is migrated? [y/N] " ans
+  case "$ans" in
+    [yY][eE][sS]|[yY])
+      echo "Skipping '$dir_name'."
+      record_outcome "$dir_name" "skipped: needs migration"
+      return 1 ;;
+  esac
+  return 0
+}
+
+lagging_sides() {
+  local IFS=,
+  printf '%s\n' "${REPO_LAGGING[*]}" | sed 's/,/, /g'
+}
+
+# Outcome text for a completed run, annotated when a side is not migrated.
+outcome_with_lagging() {
+  if [ ${#REPO_LAGGING[@]} -gt 0 ]; then
+    printf '%s (needs migration: %s)\n' "$1" "$(lagging_sides)"
+  else
+    printf '%s\n' "$1"
+  fi
 }
 
 # Probe the remote host for VeraCrypt-mounted container names.
@@ -246,7 +313,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v2.2.0"
+VERSION="v2.3.0"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.
@@ -694,13 +761,25 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
     info_msg "First sync for '$dir_name' -- unison archive will be created."
   fi
 
-  # Resolve this repo's unison state directory, refuse a half-finished
-  # relocation, and seed the per-container profile. Must precede the unison
-  # invocation and every preflight that reads the profile.
-  if ! resolve_repo_state "$dir_name" "$is_additional"; then
+  # An interrupted `vera migrate-state` leaves its staging
+  # directory behind, and until a re-run removes it the state directory may
+  # hold one ar* of a pair without the other -- which unison reads as a
+  # first sync, re-fingerprinting and resurrecting deletions. Skip rather
+  # than guess; the remedy is to re-run the verb, which resumes the move.
+  if [ "$is_additional" != true ] && is_container_symlink "$dir_name" "$HOME_DIR" \
+     && migration_in_progress "$dir_name" "$HOME_DIR"; then
+    warn_msg "Skipping '$dir_name': an interrupted 'vera migrate-state' left '$(migrate_staging_dir "$dir_name" "$HOME_DIR")'."
+    warn_msg "Re-run 'vera migrate-state -c $dir_name' to finish the move, then sync again."
+    record_outcome "$dir_name" "skipped: migration in progress"
+    ANY_FAILED=true
     echo
     continue
   fi
+
+  # Resolve this side's unison state directory and seed the
+  # per-container profile. Must precede the unison invocation and every
+  # preflight that reads the profile.
+  resolve_repo_state "$dir_name" "$is_additional"
   ensure_unison_profile "$REPO_UNISON_DIR"
   if [ "$REPO_RELOCATED" = true ]; then
     info_msg "Unison state for '$dir_name' is relocated into the container: '$REPO_UNISON_DIR'."
@@ -745,14 +824,19 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       fi
     fi
 
-    # Responder-side migration guard. Deliberately after the
+    # Per-side placement, remote half. Deliberately after the
     # mounted-container checks above: a container that is not mounted on the
-    # peer must report that, not "the peer is not relocated".
-    if [ "$REPO_RELOCATED" = true ] && [ "$SKIP_REMOTE_MOUNT_CHECK" = false ]; then
-      if ! check_remote_state_migrated "$dir_name" "$REMOTE_HOST"; then
+    # peer must report that, not where the peer keeps its archives.
+    REPO_REMOTE_DICTATED=false
+    if [ "$REPO_IS_CONTAINER" = true ]; then
+      if ! resolve_remote_state "$dir_name" "$REMOTE_HOST"; then
         echo
         continue
       fi
+    fi
+    if ! offer_migration_skip "$dir_name"; then
+      echo
+      continue
     fi
 
     dest_dir="$BASE_DIR/$dir_name"
@@ -785,11 +869,19 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       fi
     elif [ "$INTERACTIVE_MODE" = true ]; then
       echo "Synchronizing local '$source_dir' -> remote '$dest_dir'..."
-      read -p "Proceed? [y/N] " ans
+      # Under -i this is the container's one prompt; when a side is
+      # not migrated it carries the question offer_migration_skip would ask.
+      if [ ${#REPO_LAGGING[@]} -gt 0 ]; then
+        read -p "Proceed with '$dir_name' (not migrated on: $(lagging_sides))? [y/N] " ans
+        skip_status="skipped: needs migration"
+      else
+        read -p "Proceed? [y/N] " ans
+        skip_status="skipped: declined"
+      fi
       case "$ans" in
         [yY][eE][sS]|[yY]) echo "Continuing..." ;;
         *)  echo "Skipping '$dir_name'."
-            record_outcome "$dir_name" "skipped: declined"
+            record_outcome "$dir_name" "$skip_status"
             echo; continue ;;
       esac
     else
@@ -820,14 +912,14 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       ${SERVER_FLAGS+"${SERVER_FLAGS[@]}"} \
       -sshargs -C "$source_dir" "$dest_dir"
     if [ "$LAST_UNISON_DRYRUN" = true ]; then
-      record_outcome "$dir_name" "dry-run"
+      record_outcome "$dir_name" "$(outcome_with_lagging dry-run)"
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then
-      record_outcome "$dir_name" "ok"
+      record_outcome "$dir_name" "$(outcome_with_lagging ok)"
       # Rule 7: refresh cached canonical tuple from observed state.
       l_hash=$(capture_local_archive_hash "$REPO_UNISON_DIR")
       r_hash=""
       if [ "$SKIP_REMOTE_MOUNT_CHECK" = false ]; then
-        if [ "$REPO_RELOCATED" = true ]; then
+        if [ "$REPO_REMOTE_DICTATED" = true ]; then
           r_hash=$(capture_remote_archive_hash "$REMOTE_HOST" "$(remote_state_dir_expr "$dir_name")")
         else
           r_hash=$(capture_remote_archive_hash "$REMOTE_HOST")
@@ -859,6 +951,11 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       fi
     fi
 
+    if ! offer_migration_skip "$dir_name"; then
+      echo
+      continue
+    fi
+
     if [ -n "$FORCE_SIDE" ]; then
       if [ "$FORCE_SIDE" = "local" ]; then
         win_label="local"
@@ -888,11 +985,19 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       fi
     elif [ "$INTERACTIVE_MODE" = true ]; then
       echo "Synchronizing local '$source_dir' -> '$dest_dir'..."
-      read -p "Proceed? [y/N] " ans
+      # Under -i this is the container's one prompt; when a side is
+      # not migrated it carries the question offer_migration_skip would ask.
+      if [ ${#REPO_LAGGING[@]} -gt 0 ]; then
+        read -p "Proceed with '$dir_name' (not migrated on: $(lagging_sides))? [y/N] " ans
+        skip_status="skipped: needs migration"
+      else
+        read -p "Proceed? [y/N] " ans
+        skip_status="skipped: declined"
+      fi
       case "$ans" in
         [yY][eE][sS]|[yY]) echo "Continuing..." ;;
         *)  echo "Skipping '$dir_name'."
-            record_outcome "$dir_name" "skipped: declined"
+            record_outcome "$dir_name" "$skip_status"
             echo; continue ;;
       esac
     else
@@ -911,9 +1016,9 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       unison vera-sync "${UNISON_FLAGS[@]}" "${EXTRA_FLAGS[@]}" \
       "$source_dir" "$dest_dir"
     if [ "$LAST_UNISON_DRYRUN" = true ]; then
-      record_outcome "$dir_name" "dry-run"
+      record_outcome "$dir_name" "$(outcome_with_lagging dry-run)"
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then
-      record_outcome "$dir_name" "ok"
+      record_outcome "$dir_name" "$(outcome_with_lagging ok)"
       # Rule 7: refresh cached canonical tuple from observed state.
       # Local SSD mode has no separate remote; remote_archive_hash stays empty.
       l_hash=$(capture_local_archive_hash "$REPO_UNISON_DIR")

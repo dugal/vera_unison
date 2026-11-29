@@ -417,8 +417,11 @@ emit_canonicalization_diff() {
   if [ "$old_local" != "$new_local" ]; then
     info_msg "Canonicalized local '$dir_name': $old_local -> $new_local (changed since last sync $last_ts)"
   fi
+  # The record holds one target per container, so a container that
+  # alternates between an SSD and a remote peer differs here on every switch.
+  # Say so, rather than reading as if this sync involved the old target.
   if [ "$old_remote" != "$new_remote" ]; then
-    info_msg "Canonicalized remote '$dir_name': $old_remote -> $new_remote (changed since last sync $last_ts)"
+    info_msg "Sync target for '$dir_name' differs from the last recorded sync ($last_ts): was $old_remote, now $new_remote. Only the most recent target is recorded, so this also appears whenever '$dir_name' alternates between targets."
   fi
   if [ -n "$old_uver" ] && [ "$old_uver" != "$new_uver" ]; then
     info_msg "Canonicalized unison version '$dir_name': $old_uver -> $new_uver (changed since last sync $last_ts)"
@@ -669,21 +672,180 @@ archive_count() {
   ls "$dir"/ar* 2>/dev/null | wc -l | tr -d ' '
 }
 
+# True when an ar* header's six fields (as archive_header_roots prints them:
+# root host, root path, then host and path of each synchronizing root) name
+# <root> -- as the archive's own root, or as a same-host root of its pair,
+# which is how an SSD pair's second local archive names the container. The
+# one ownership test, shared by `vera migrate-state` (what to move) and the
+# placement rule below (has this container ever synced).
+header_fields_name_root() {
+  local rh="$1" rp="$2" h1="$3" p1="$4" h2="$5" p2="$6" root="$7"
+  [ "$rp" = "$root" ] \
+    || { [ "$h1" = "$rh" ] && [ "$p1" = "$root" ]; } \
+    || { [ "$h2" = "$rh" ] && [ "$p2" = "$root" ]; }
+}
+
+# True when this node's default unison directory holds an ar* whose header
+# names the container's current resolved root: the container has synced
+# from here before, whatever ~/.vera-sync says.
+legacy_archive_names_container() {
+  local name="$1" home="${2:-$HOME}" root dir f hdr rh rp h1 p1 h2 p2
+  root=$(cd -P "$home/$name" 2>/dev/null && pwd -P) || return 1
+  dir=$(find_unison_dir)
+  [ -d "$dir" ] || return 1
+  for f in "$dir"/ar*; do
+    [ -f "$f" ] || continue
+    hdr=$(archive_header_roots "$f") || continue
+    # Read field by field: a host may be empty, and word-splitting would
+    # collapse it and shift every field after it.
+    {
+      IFS= read -r rh; IFS= read -r rp
+      IFS= read -r h1; IFS= read -r p1
+      IFS= read -r h2; IFS= read -r p2
+    } <<< "$hdr"
+    header_fields_name_root "$rh" "$rp" "$h1" "$p1" "$h2" "$p2" "$root" && return 0
+  done
+  return 1
+}
+
+# Per-side placement rule for THIS node (introduced in v2.2.0, reworked in v2.3.0, Stage
+# B): a container's unison state is relocated when its internal-sibling
+# state directory exists and either holds an ar*, or the pair has no sync on
+# record (first sync: relocated by construction), or ~/.unison holds nothing
+# to fall back to. An empty state directory with a prior sync and archives
+# still in ~/.unison is NOT relocated: `vera mount` creates the directory for
+# every container, so its existence alone no longer signals a migration.
+#
+# "No sync on record" is not trusted on the cached tuple alone. A record
+# goes missing in ordinary ways -- ~/.vera-sync deleted or not restored, a
+# container last synced before v1.2.0 wrote records, a hub that has only
+# ever responded for it -- and with B1's always-present state directory a
+# missing record would send an un-migrated container to an EMPTY archive set,
+# which resurrects deletions. So a legacy ar* whose header names this
+# container's root also counts as a prior sync, and keeps the side on the
+# legacy directory.
+#
+# One rule, shared by `vera sync` (which acts on it) and `vera diag sync`
+# (which reports it), so Stage C's "relocated everywhere" evidence means what
+# the sync does. Caller must have established that <name> is a container
+# symlink. Returns 0 when relocated.
+container_state_relocated() {
+  local name="$1" home="${2:-$HOME}" state_dir
+  state_dir=$(container_state_dir "$name" "$home")
+  [ -d "$state_dir" ] || return 1
+  [ "$(archive_count "$state_dir")" -gt 0 ] && return 0
+  legacy_archive_names_container "$name" "$home" && return 1
+  if [ "$(archive_count "$(find_unison_dir)")" -gt 0 ] \
+     && [ -f "$(vera_sync_cache_file "$name")" ]; then
+    return 1
+  fi
+  return 0
+}
+
+# Remote half of the same rule, from a remote_state_probe reply
+# ("<exists> <state_ar> <legacy_ar> [<migrating> [<legacy_mine>]]"): the peer
+# is relocated when its state directory holds an ar*, or on a first sync.
+# Returns 0 when relocated, 1 when not, 2 when the reply is unreadable, 3 when
+# the peer has an interrupted `vera migrate-state` (its staging directory
+# exists), so its state directory may hold only part of a pair.
+#
+# "First sync" is decided as on the local side: the cached tuple's absence is
+# not enough when the peer's legacy directory holds an ar* whose header names
+# the peer's own root for this container (field 5) -- the record is ours, not
+# the peer's, and dictating an empty state directory to a peer with a prior
+# archive resurrects deletions. A reply without field 4 reads as not
+# migrating; without field 5, as no legacy archive of this container (the
+# probe shapes before each field existed).
+peer_state_relocated() {
+  local name="$1" probe="$2" ex sc lc mp lm
+  read -r ex sc lc mp lm <<< "$probe"
+  [[ "${ex:-}" =~ ^[01]$ && "${sc:-}" =~ ^[0-9]+$ && "${lc:-}" =~ ^[0-9]+$ ]] || return 2
+  [[ "${mp:-0}" =~ ^[01]$ && "${lm:-0}" =~ ^[01]$ ]] || return 2
+  [ "${mp:-0}" -eq 1 ] && return 3
+  [ "$sc" -gt 0 ] && return 0
+  [ "${lm:-0}" -eq 1 ] && return 1
+  [ -f "$(vera_sync_cache_file "$name")" ] || return 0
+  return 1
+}
+
+# ---------------------------------------------------------------------------
+# Migration staging and archive identification
+# ---------------------------------------------------------------------------
+
+# `vera migrate-state` stages copies here, inside the state directory, before
+# renaming them into place. No set of renames is atomic across files, and an
+# SSD pair has two ar* that must arrive together, so while this directory
+# exists the state directory may hold only part of a pair. `vera sync` skips
+# the container on either side until a re-run of the verb removes it.
+# A fixed internal literal: safe to interpolate into remote command strings.
+MIGRATE_STAGING_NAME=".migrate-staging"
+
+migrate_staging_dir() {
+  printf '%s\n' "$(container_state_dir "$1" "${2:-$HOME}")/$MIGRATE_STAGING_NAME"
+}
+
+# True when an interrupted migration left its staging directory behind.
+migration_in_progress() {
+  [ -d "$(migrate_staging_dir "$1" "${2:-$HOME}")" ]
+}
+
+# Read the root identification from an ar* header (measured against real unison,
+# tests/verification/vu_088_archive_rename_probe.sh):
+#   line 1: Unison archive format <N>
+#   line 2: Archive for root //<host>//<path> synchronizing roots
+#           //<host>//<path1>, //<host>//<path2>
+# The header is plaintext at the start of an otherwise binary file. On
+# success prints six lines -- root host, root path, then host and path of
+# each synchronizing root -- and returns 0. Returns 1 for anything else (not
+# an archive, an unknown layout, a root that is not one of the pair), so a
+# caller can refuse to move what it cannot positively identify. Never runs
+# unison: `-showarchive` performs a full sync.
+archive_header_roots() {
+  local f="$1" l1="" l2="" re
+  { IFS= read -r l1 && IFS= read -r l2; } < <(LC_ALL=C head -c 65536 "$f" 2>/dev/null) || return 1
+  # Byte semantics for the match; `local` restores the caller's locale.
+  local LC_ALL=C
+  [[ "$l1" =~ ^Unison\ archive\ format\ [0-9]+$ ]] || return 1
+  re='^Archive for root //([^/ ]*)/(/.*) synchronizing roots //([^/ ]*)/(/.*), //([^/ ]*)/(/.*)$'
+  [[ "$l2" =~ $re ]] || return 1
+  local rh="${BASH_REMATCH[1]}" rp="${BASH_REMATCH[2]}"
+  local h1="${BASH_REMATCH[3]}" p1="${BASH_REMATCH[4]}"
+  local h2="${BASH_REMATCH[5]}" p2="${BASH_REMATCH[6]}"
+  # The archive's own root is always one of the pair; anything else is a
+  # layout this parser does not understand.
+  if ! { [ "$rh" = "$h1" ] && [ "$rp" = "$p1" ]; } \
+     && ! { [ "$rh" = "$h2" ] && [ "$rp" = "$p2" ]; }; then
+    return 1
+  fi
+  printf '%s\n' "$rh" "$rp" "$h1" "$p1" "$h2" "$p2"
+}
+
 # Probe a peer's state for one container in a single round trip (the
 # responder-side migration carry-forward): whether its state directory exists,
-# how many ar* it holds, and how many ar* remain in its legacy unison
-# directory. Prints `<exists:0|1> <state_ar_count> <legacy_ar_count>`; empty
-# on ssh failure.
+# how many ar* it holds, how many ar* remain in its legacy unison directory,
+# whether an interrupted `vera migrate-state` left its staging directory
+# behind, and whether the legacy directory holds an ar* of THIS container.
+# Prints `<exists:0|1> <state_ar_count> <legacy_ar_count> <migrating:0|1>
+# <legacy_mine:0|1>`; empty on ssh failure.
 #
-# Three facts in one connection because the responder-side guard needs all
-# three and ssh latency dominates. The legacy cascade here deliberately does
+# legacy_mine: some legacy ar* has, as line 2 of its header, "Archive for
+# root //<host>/<R> synchronizing roots ...", where <R> is the peer's own
+# resolved root for the container (`cd -P` through its mount symlink, which
+# is what unison records). The archive's own root, not either synchronizing
+# root: the peer's archive for a pair always names the peer's side as its
+# own. This is the peer-side half of "a missing cached tuple is not proof of
+# a first sync" (see container_state_relocated).
+#
+# All facts in one connection because the responder-side guard needs them
+# together and ssh latency dominates. The legacy cascade here deliberately does
 # NOT consult the peer's $UNISON: under relocation the only thing that sets
 # UNISON on the responder is our own -servercmd, so reading it back would
 # report our dictation as if it were the peer's prior state.
 remote_state_probe() {
   local host="$1"
-  local dictated_expr
+  local dictated_expr name_q
   dictated_expr=$(remote_state_dir_expr "$2")
+  name_q=$(shell_quote "$2")
   ssh -o BatchMode=yes "$host" "
     d=$dictated_expr
     if [ -d \"\$d\" ]; then ex=1; sc=\$(ls \"\$d\"/ar* 2>/dev/null | wc -l | tr -d ' '); else ex=0; sc=0; fi
@@ -695,7 +857,19 @@ remote_state_probe() {
       l=\"\$HOME/.unison\"
     fi
     lc=\$(ls \"\$l\"/ar* 2>/dev/null | wc -l | tr -d ' ')
-    printf '%s %s %s\n' \"\$ex\" \"\$sc\" \"\$lc\"
+    if [ -d \"\$d/$MIGRATE_STAGING_NAME\" ]; then mp=1; else mp=0; fi
+    lm=0
+    r=\$(cd -P \"\$HOME\"/$name_q 2>/dev/null && pwd -P)
+    if [ -n \"\$r\" ]; then
+      for f in \"\$l\"/ar*; do
+        [ -f \"\$f\" ] || continue
+        h=\$(head -c 65536 \"\$f\" 2>/dev/null | LC_ALL=C sed -n 2p)
+        case \"\$h\" in
+          \"Archive for root //\"*\"/\$r synchronizing roots \"*) lm=1; break ;;
+        esac
+      done
+    fi
+    printf '%s %s %s %s %s\n' \"\$ex\" \"\$sc\" \"\$lc\" \"\$mp\" \"\$lm\"
   "
 }
 

@@ -10,14 +10,16 @@
 # is internal-sibling: inside the container, above the replica root, so unison
 # never traverses it and containment is structural rather than an ignore.
 #
-# Adoption is by PRESENCE of the state directory, not by a flag, so the two
-# assertions that matter most are the guards: the half-finished relocation
-# (configuration flipped before the bytes were moved, which would otherwise
-# re-fingerprint the whole tree from an empty archive directory) and the
-# channel sweep (a remote channel left probing the peer for $UNISON reports one
-# directory while unison writes to another -- footgun 2 reintroduced by the
-# mechanism chosen to fix it).
-#
+# Placement is decided PER SIDE: each side uses its state
+# directory once that holds an archive, otherwise its default unison
+# directory, and nothing refuses before Stage D -- an un-migrated side is a
+# warning, a skip offer on a terminal, and a summary annotation. The
+# assertions that matter most are the four initiator/peer combinations
+# (including the v2.2.0 hole, where a migrated peer was never dictated its
+# state dir), the empty-state-dir fallback that replaced the half-migration
+# refusal, and the channel sweep (a remote channel left probing the peer for
+# $UNISON reports one directory while unison writes to another).
+
 # Runs entirely against a synthetic $HOME with PATH-injected dscl / veracrypt /
 # ssh / unison mocks and -E (print, do not execute). No sudo, no network, no
 # real containers. Responder-side behavior is EMULATED here: the live-peer and
@@ -57,6 +59,9 @@ mkdir -p "$H/plaindir"
 : > "$H/.unison/ar9999legacy"
 # A prior successful sync for alpha, so the guard is not in its first-sync case.
 echo "canonical_local_root=$H/alpha" > "$H/.vera-sync/last-sync.alpha"
+# beta has synced before too, so it is an un-migrated container rather than a
+# first sync (which is relocated by construction on the peer).
+echo "canonical_local_root=$H/beta" > "$H/.vera-sync/last-sync.beta"
 
 cat > "$BIN/dscl" <<MOCK
 #!/usr/bin/env bash
@@ -113,8 +118,13 @@ chmod +x "$BIN"/dscl "$BIN"/veracrypt "$BIN"/unison "$BIN"/ssh
 
 run_sync() {
   : > "$SSH_LOG"
-  PATH="$BIN:$PATH" HOME="$H" "$PROJECT_ROOT/bin/sync_volumes.sh" "$@" 2>&1
+  PATH="$BIN:$PATH" HOME="$H" "$PROJECT_ROOT/bin/sync_volumes.sh" "$@" 2>&1 </dev/null
 }
+
+# The unison line for one container, from -E output.
+unison_line() { grep -F "Would run" <<< "$1" | grep -F "$H/$2 " || true; }
+# The summary line for one container.
+summary_line() { sed -n '/^Per-repository outcomes:/,$p' <<< "$1" | grep -E "  $2\$" || true; }
 
 STATE_ALPHA="$H/alpha/../.unison"
 
@@ -152,47 +162,112 @@ else
 fi
 
 #############################################################################
-# 2. A container with no state dir is untouched: today's behavior, and nothing
-#    creates the directory -- its absence IS the "not migrated" answer.
+# 2. Per-side placement, all four initiator/peer
+#    combinations. Each side uses its state directory if that holds an
+#    archive, otherwise its default unison directory, and -servercmd is
+#    dictated only when the PEER is migrated. Nothing refuses before Stage D.
+#    alpha = local migrated, beta = local not migrated (no state dir).
+#    MOCK_SSH_REPLY "1 1 0" = peer migrated; "1 0 4" = peer not migrated.
 #############################################################################
-if grep -qF "env UNISON=$H/.unison unison vera-sync" <<< "$out"; then
-  pass "a container with no state dir keeps using the legacy unison directory"
+# (a) local migrated + peer migrated: section 1's run -- state dirs on both.
+if summary_line "$out" alpha | grep -qF "needs migration"; then
+  fail "a container migrated on both sides was reported as needing migration"
 else
-  fail "non-relocated container did not use the legacy unison directory"
+  pass "migrated on both sides: no migration annotation"
+fi
+# (b) local NOT migrated + peer migrated: the v2.2.0 hole. The peer's
+#     archives are in its container, so it must be dictated there even
+#     though this side is still on the legacy directory.
+bl=$(unison_line "$out" beta)
+if grep -qF "env UNISON=$H/.unison unison vera-sync" <<< "$bl"; then
+  pass "local not migrated: this side keeps the legacy unison directory"
+else
+  fail "local not migrated: wrong local state dir: $bl"
+fi
+if grep -qF -- "-servercmd" <<< "$bl"; then
+  pass "peer migrated: -servercmd is dictated even though this side is not"
+else
+  fail "peer migrated but not dictated -- the peer would re-fingerprint from an empty ~/.unison"
+fi
+if summary_line "$out" beta | grep -qF "dry-run (needs migration: local)"; then
+  pass "summary names the lagging side: $(summary_line "$out" beta | sed 's/^ *//')"
+else
+  fail "beta summary wrong: '$(summary_line "$out" beta)'"
 fi
 if [ -e "$H/.mounts/beta/.unison" ]; then
-  fail "a state directory was created for a container that has not migrated"
+  fail "vera sync created a state directory (that is mount's and migrate-state's job)"
 else
-  pass "no state directory is created behind the operator's back"
+  pass "vera sync creates no state directory"
 fi
-if grep -qF "-servercmd" <<< "$(grep -F "UNISON=$H/.unison" <<< "$out")"; then
-  fail "a non-relocated container dictated \$UNISON to the responder"
+out=$(MOCK_SSH_REPLY="1 0 4" run_sync -E -r user@peer)
+rc=$?
+# (c) local migrated + peer NOT migrated: mixed placement, no refusal.
+al=$(unison_line "$out" alpha)
+if grep -qF "env UNISON=$STATE_ALPHA unison vera-sync" <<< "$al" && ! grep -qF -- "-servercmd" <<< "$al"; then
+  pass "peer not migrated: this side uses its state dir, the peer keeps its default (no -servercmd)"
 else
-  pass "no -servercmd for a non-relocated container"
+  fail "mixed placement wrong for alpha: $al"
+fi
+if summary_line "$out" alpha | grep -qF "dry-run (needs migration: user@peer)"; then
+  pass "summary names the peer as the lagging side"
+else
+  fail "alpha summary wrong: '$(summary_line "$out" alpha)'"
+fi
+# (d) neither side migrated: legacy on both, both named.
+bl=$(unison_line "$out" beta)
+if grep -qF "env UNISON=$H/.unison unison vera-sync" <<< "$bl" && ! grep -qF -- "-servercmd" <<< "$bl"; then
+  pass "neither side migrated: legacy unison directory on both sides"
+else
+  fail "neither-migrated placement wrong for beta: $bl"
+fi
+if summary_line "$out" beta | grep -qF "dry-run (needs migration: local, user@peer)"; then
+  pass "summary names both lagging sides"
+else
+  fail "beta summary wrong: '$(summary_line "$out" beta)'"
+fi
+if grep -qF "skipped: remote not relocated" <<< "$out" || grep -qF "Refusing" <<< "$out"; then
+  fail "a one-sided migration was refused (refusals are Stage D)"
+else
+  pass "no refusal for any combination"
+fi
+[ "$rc" -eq 0 ] && pass "exit 0 with un-migrated sides" || fail "exit $rc with un-migrated sides"
+if grep -qF "WARNING: 'alpha' is not migrated on: user@peer." <<< "$out" \
+   && grep -qF "WARNING: 'beta' is not migrated on: local, user@peer." <<< "$out" \
+   && [ "$(grep -cF "Run 'vera migrate-state'" <<< "$out")" -eq 2 ]; then
+  pass "a top-of-sync warning per un-migrated container names the sides and vera migrate-state"
+else
+  fail "top-of-sync warnings missing or wrong"
+  grep -F WARNING <<< "$out"
+fi
+if grep -qF "until it is migrated?" <<< "$out"; then
+  fail "prompted with non-TTY stdin"
+else
+  pass "non-TTY stdin: warning printed, no prompt, sync proceeds"
 fi
 
 #############################################################################
-# 3. Q4's mandatory guard: configuration flipped before the bytes were moved.
+# 3. The v2.2.0 half-migration refusal is now a fallback: an empty state dir
+#    with a prior sync and legacy archives syncs against the legacy
+#    directory, warning, rather than refusing.
 #############################################################################
 mv "$H/.mounts/alpha/.unison/ar0000alpha" "$TEST_DIR/parked_ar"
 out=$(MOCK_SSH_REPLY="1 1 0" run_sync -E -r user@peer)
-if grep -qF "skipped: half-migrated state dir" <<< "$out" \
-   && grep -qF "half-finished relocation" <<< "$out"; then
-  pass "half-migrated state dir refuses with a named outcome"
+if grep -qF "skipped: half-migrated state dir" <<< "$out"; then
+  fail "the half-migrated case still refuses"
 else
-  fail "half-migrated state dir was not refused"
-  echo "$out"
+  pass "empty state dir + cached tuple + legacy archives: no refusal"
 fi
-if grep -qE "Would run: env UNISON=[^ ]*alpha[^ ]* unison" <<< "$out"; then
-  fail "unison ran for a container the guard should have refused"
+if grep -qF "env UNISON=$H/.unison unison vera-sync" <<< "$(unison_line "$out" alpha)"; then
+  pass "it syncs against the legacy archives that exist, not the empty state dir"
 else
-  pass "the refused container is not handed to unison at all"
+  fail "half-migrated fallback used the wrong state dir: $(unison_line "$out" alpha)"
 fi
-if grep -qF "showarchive" <<< "$out"; then
-  pass "the refusal names the tool that identifies a pair's archives"
+if grep -qF "vera migrate-state" <<< "$out" && summary_line "$out" alpha | grep -qF "needs migration: local"; then
+  pass "the fallback warns with 'vera migrate-state' and annotates the summary"
 else
-  fail "the refusal does not say how to find the right archives"
+  fail "fallback warning/annotation missing"
 fi
+mv "$TEST_DIR/parked_ar" "$H/.mounts/alpha/.unison/ar0000alpha"
 
 #############################################################################
 # 4. First sync for a pair is correct by construction, not refused: a container
@@ -211,25 +286,214 @@ else
   fail "new container did not adopt the in-container state dir"
 fi
 mv "$TEST_DIR/parked_cache" "$H/.vera-sync/last-sync.alpha"
-mv "$TEST_DIR/parked_ar" "$H/.mounts/alpha/.unison/ar0000alpha"
 
 #############################################################################
-# 5. The responder-side half of the guard. The initiator dictates the path, so
-#    a peer that has not migrated re-fingerprints from an empty directory --
-#    footgun 1 from the other end, invisible to the initiator-side guard.
+# 4b. A missing cached tuple is not proof of a first sync. With B1 every
+#     mounted container has a state directory, so trusting the record's
+#     absence would send an un-migrated container whose record went missing
+#     (deleted ~/.vera-sync, an unrestored home, a hub that only ever
+#     responded) to an EMPTY archive set -- resurrected deletions. A legacy
+#     ar* whose header names the container's root counts as a prior sync, on
+#     each side.
 #############################################################################
-out=$(MOCK_SSH_REPLY="1 0 4" run_sync -E -r user@peer)
-if grep -qF "skipped: remote not relocated" <<< "$out"; then
-  pass "a peer holding archives only in its own unison directory is refused"
+# Header layout as measured against real unison: line 1 format, line 2 roots.
+write_ar() {  # <file> <own root> <other root>
+  printf 'Unison archive format 23\nArchive for root //thishost/%s synchronizing roots //thishost/%s, //peer/%s\n\001\002\003' \
+    "$2" "$2" "$3" > "$1"
+}
+ALPHA_ROOT=$(cd -P "$H/alpha" && pwd -P)
+BETA_ROOT=$(cd -P "$H/beta" && pwd -P)
+mv "$H/.mounts/alpha/.unison/ar0000alpha" "$TEST_DIR/parked_ar"
+mv "$H/.vera-sync/last-sync.alpha" "$TEST_DIR/parked_cache"
+
+# (a) local: record missing, legacy archive names alpha -> stay on legacy.
+write_ar "$H/.unison/ar1111alpha" "$ALPHA_ROOT" "/home/peer/alpha"
+out=$(MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer)
+if grep -qF "env UNISON=$H/.unison unison vera-sync" <<< "$(unison_line "$out" alpha)" \
+   && summary_line "$out" alpha | grep -qF "needs migration: local"; then
+  pass "record missing + a legacy ar* naming the container: falls back to the legacy dir, not the empty state dir"
 else
-  fail "responder-side guard did not fire"
+  fail "record missing sent an un-migrated container to its empty state dir: $(unison_line "$out" alpha)"
+fi
+rm "$H/.unison/ar1111alpha"
+
+# (b) local: a legacy archive of a DIFFERENT container does not block a new one.
+write_ar "$H/.unison/ar2222beta" "$BETA_ROOT" "/home/peer/beta"
+out=$(MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer)
+if grep -qF "env UNISON=$STATE_ALPHA unison vera-sync" <<< "$(unison_line "$out" alpha)"; then
+  pass "another container's legacy ar* does not stop a new container going straight to its state dir"
+else
+  fail "a new container was held on the legacy dir by another container's archive: $(unison_line "$out" alpha)"
+fi
+rm "$H/.unison/ar2222beta"
+mv "$TEST_DIR/parked_ar" "$H/.mounts/alpha/.unison/ar0000alpha"
+
+# (c) remote: record missing, peer's legacy dir holds alpha's archive
+#     (probe field 5) -> the peer keeps its default, no -servercmd.
+out=$(MOCK_SSH_REPLY="1 0 3 0 1" run_sync -E -r user@peer)
+al=$(unison_line "$out" alpha)
+if ! grep -qF -- "-servercmd" <<< "$al" && summary_line "$out" alpha | grep -qF "needs migration: user@peer"; then
+  pass "record missing + peer legacy ar* of the container: peer is not dictated an empty state dir"
+else
+  fail "peer with a legacy archive was dictated its empty state dir: $al"
+fi
+out=$(MOCK_SSH_REPLY="1 0 3 0 0" run_sync -E -r user@peer)
+if grep -qF -- "-servercmd" <<< "$(unison_line "$out" alpha)"; then
+  pass "record missing + no legacy ar* of the container on the peer: a first sync, dictated"
+else
+  fail "a genuine first sync was not dictated to the peer"
+fi
+out=$(MOCK_SSH_REPLY="1 0 3 0 7" run_sync -E -r user@peer)
+summary_line "$out" alpha | grep -qF "skipped: remote state probe failed" \
+  && pass "an invalid field 5 is an unreadable probe" \
+  || fail "invalid field 5 accepted: '$(summary_line "$out" alpha)'"
+mv "$TEST_DIR/parked_cache" "$H/.vera-sync/last-sync.alpha"
+
+# (d) The probe's remote script itself. The ssh mocks above match strings and
+#     never run them, so execute the real command under /bin/sh with a fake
+#     peer home, as the peer's shell would.
+PEER_H="$TEST_DIR/peerhome"
+mkdir -p "$PEER_H/.unison" "$PEER_H/m/alpha/alpha" "$PEER_H/m/alpha/.unison" "$PEER_H/m/beta/beta"
+ln -s "$PEER_H/m/alpha/alpha" "$PEER_H/alpha"
+ln -s "$PEER_H/m/beta/beta" "$PEER_H/beta"
+P_ALPHA=$(cd -P "$PEER_H/alpha" && pwd -P)
+write_ar "$PEER_H/.unison/ar3333" "$P_ALPHA" "/elsewhere/alpha"
+: > "$PEER_H/.unison/ar4444empty"
+EVAL_BIN="$TEST_DIR/evalbin"; mkdir -p "$EVAL_BIN"
+cat > "$EVAL_BIN/ssh" <<MOCK4
+#!/usr/bin/env bash
+cmd=""; for cmd; do :; done
+HOME="$PEER_H" exec /bin/sh -c "\$cmd"
+MOCK4
+chmod +x "$EVAL_BIN/ssh"
+probe_of() { PATH="$EVAL_BIN:$PATH" bash -c "source lib/common.sh; remote_state_probe peer '$1'"; }
+pa=$(probe_of alpha); pb=$(probe_of beta)
+if [ "$pa" = "1 0 2 0 1" ] && [ "$pb" = "0 0 2 0 0" ]; then
+  pass "the real probe script reports field 5 by header: alpha '$pa', beta '$pb'"
+else
+  fail "real probe script: alpha '$pa' (want '1 0 2 0 1'), beta '$pb' (want '0 0 2 0 0')"
+fi
+
+#############################################################################
+# 5. Probe failure, and -X. A failed probe leaves the peer's archive location
+#    unknown, so the container is skipped rather than guessed at. -X bypasses
+#    the probe and keeps the v2.2.0 rule: dictate iff this side is relocated.
+#############################################################################
+out=$(MOCK_SSH_REPLY="garbage" run_sync -E -r user@peer)
+rc=$?
+if summary_line "$out" alpha | grep -qF "skipped: remote state probe failed" \
+   && [ -z "$(unison_line "$out" alpha)" ]; then
+  pass "an unreadable peer probe skips the container"
+else
+  fail "probe failure did not skip alpha"
   echo "$out"
 fi
-out=$(MOCK_SSH_REPLY="1 0 4" run_sync -E -X -r user@peer)
-if grep -qF "skipped: remote not relocated" <<< "$out"; then
-  fail "-X did not bypass the responder-side guard"
+[ "$rc" -ne 0 ] && pass "a probe failure makes the run exit non-zero ($rc)" || fail "probe failure exited 0"
+out=$(MOCK_SSH_REPLY="garbage" run_sync -E -X -r user@peer)
+if grep -qF -- "-servercmd" <<< "$(unison_line "$out" alpha)" \
+   && ! grep -qF -- "-servercmd" <<< "$(unison_line "$out" beta)" \
+   && ! grep -qF "probe failed" <<< "$out"; then
+  pass "-X skips the probe and dictates only for the locally relocated container"
 else
-  pass "-X bypasses the responder-side probe, like every other remote check"
+  fail "-X placement wrong"
+  grep -F 'Would run' <<< "$out"
+fi
+
+#############################################################################
+# 5c. An interrupted `vera migrate-state`. While a staging
+#     directory exists the state directory may hold only part of a pair, so
+#     the container is skipped -- on either side -- and the run exits
+#     non-zero; other containers still sync. A three-field probe reply (no
+#     staging field) still reads as not migrating.
+#############################################################################
+mkdir -p "$H/.mounts/alpha/.unison/.migrate-staging"
+out=$(MOCK_SSH_REPLY="1 1 0 0" run_sync -E -r user@peer); rc=$?
+if summary_line "$out" alpha | grep -qF "skipped: migration in progress" \
+   && [ -z "$(unison_line "$out" alpha)" ] \
+   && grep -qF "vera migrate-state -c alpha" <<< "$out" \
+   && [ -n "$(unison_line "$out" beta)" ]; then
+  pass "a local staging directory skips the container, names the re-run, and beta still syncs"
+else
+  fail "local staging guard did not skip alpha"
+  echo "$out"
+fi
+[ "$rc" -ne 0 ] && pass "a local migration in progress exits non-zero ($rc)" || fail "local migration in progress exited 0"
+rmdir "$H/.mounts/alpha/.unison/.migrate-staging"
+
+out=$(MOCK_SSH_REPLY="1 1 0 1" run_sync -E -r user@peer); rc=$?
+if summary_line "$out" alpha | grep -qF "skipped: remote migration in progress" \
+   && [ -z "$(unison_line "$out" alpha)" ] && [ "$rc" -ne 0 ]; then
+  pass "a peer staging directory (probe field 4) skips the container, exit non-zero"
+else
+  fail "remote staging guard did not skip alpha (rc=$rc)"
+  echo "$out"
+fi
+out=$(MOCK_SSH_REPLY="1 1 0" run_sync -E -r user@peer)
+if grep -qF "env UNISON=$STATE_ALPHA unison vera-sync" <<< "$out"; then
+  pass "a three-field probe reply still reads as not migrating"
+else
+  fail "three-field probe reply no longer accepted"
+fi
+
+#############################################################################
+# 5b. The skip offer, on a real terminal (expect). Default proceeds; y skips
+#     as `skipped: needs migration` without touching the exit status; -i
+#     merges it into the one Proceed prompt; -q still shows it.
+#############################################################################
+if command -v expect >/dev/null 2>&1; then
+  # run_tty <answer> <sync args...>: answers every [y/N] prompt with <answer>.
+  cat > "$TEST_DIR/tty.exp" <<'EXP'
+set timeout 20
+log_user 1
+spawn -noecho {*}$argv
+expect {
+  -re {\[y/N\] $} { send "$env(ANS)\r"; exp_continue }
+  eof
+}
+lassign [wait] pid spawnid os rc
+puts "EXPECT_RC=$rc"
+EXP
+  run_tty() {
+    local ans="$1"; shift
+    ANS="$ans" MOCK_SSH_REPLY="1 0 4" PATH="$BIN:$PATH" HOME="$H" \
+      expect "$TEST_DIR/tty.exp" "$PROJECT_ROOT/bin/sync_volumes.sh" "$@" 2>&1 | tr -d '\r'
+  }
+  out=$(run_tty "" -E -r user@peer)
+  n=$(grep -cF "until it is migrated? [y/N]" <<< "$out")
+  if [ "$n" -eq 2 ] && summary_line "$out" alpha | grep -qF "dry-run (needs migration: user@peer)"; then
+    pass "on a TTY each un-migrated container is offered a skip; Enter proceeds"
+  else
+    fail "TTY default: $n prompts; alpha summary '$(summary_line "$out" alpha)'"
+    echo "$out"
+  fi
+  out=$(run_tty y -E -r user@peer)
+  if summary_line "$out" alpha | grep -qF "skipped: needs migration" \
+     && summary_line "$out" beta | grep -qF "skipped: needs migration" \
+     && [ -z "$(unison_line "$out" alpha)" ] \
+     && grep -qF "EXPECT_RC=0" <<< "$out"; then
+    pass "answering y skips as 'skipped: needs migration' and exits 0"
+  else
+    fail "answering y did not skip cleanly"
+    echo "$out"
+  fi
+  out=$(run_tty n -E -i -r user@peer)
+  n_alpha=$(grep -cE "\[y/N\]" <<< "$(sed -n "/'alpha' is not migrated/,/'beta' is not migrated/p" <<< "$out")")
+  if [ "$n_alpha" -eq 1 ] && grep -qF "Proceed with 'alpha' (not migrated on: user@peer)? [y/N]" <<< "$out" \
+     && summary_line "$out" alpha | grep -qF "skipped: needs migration"; then
+    pass "-i asks exactly one prompt per container, carrying the migration question"
+  else
+    fail "-i prompt count for alpha is $n_alpha"
+    echo "$out"
+  fi
+  out=$(run_tty "" -E -q -r user@peer)
+  if grep -qF "WARNING: 'alpha' is not migrated" <<< "$out" && grep -qF "until it is migrated? [y/N]" <<< "$out"; then
+    pass "-q still shows the warning and the skip offer"
+  else
+    fail "-q suppressed the migration warning or prompt"
+    echo "$out"
+  fi
+else
+  fail "expect not found; the TTY prompt tests cannot run"
 fi
 
 #############################################################################
@@ -442,8 +706,38 @@ else
   fail "no warning for a logfile outside the container with log = true"
 fi
 
+#############################################################################
+# 13. `vera diag sync` reports placement by the same rule vera sync acts on
+#     It is Stage C's evidence, so an EMPTY state directory -- what
+#     `vera mount` now creates for every container -- must not read as
+#     relocated, and the peer's placement is its own.
+#############################################################################
+mkdir -p "$H/.mounts/beta/.unison"   # as vera mount now leaves it: empty
+run_diag() {
+  PATH="$BIN:$PATH" HOME="$H" "$PROJECT_ROOT/bin/vera_diag.sh" sync "$@" 2>&1 </dev/null
+}
+out=$(MOCK_SSH_REPLY="1 0 4" run_diag -r user@peer alpha)
+if grep -qE "placement +relocated" <<< "$(sed -n '/^Local archives:/,/^$/p' <<< "$out")" \
+   && grep -qF "not migrated; run 'vera migrate-state' on user@peer" <<< "$out" \
+   && grep -qF -- "- not migrated on user@peer" <<< "$out"; then
+  pass "diag: local relocated, peer reported as not migrated on its own"
+else
+  fail "diag placement wrong for alpha"
+  echo "$out"
+fi
+out=$(MOCK_SSH_REPLY="1 1 0" run_diag -r user@peer beta)
+if grep -qF "legacy (plaintext unison directory) -- not migrated" <<< "$(sed -n '/^Local archives:/,/^$/p' <<< "$out")" \
+   && grep -qF -- "- not migrated on this node" <<< "$out" \
+   && grep -qE "placement +relocated" <<< "$(sed -n '/^Remote archives/,/^$/p' <<< "$out")"; then
+  pass "diag: an empty state dir is not 'relocated'; a migrated peer is"
+else
+  fail "diag placement wrong for beta"
+  echo "$out"
+fi
+rmdir "$H/.mounts/beta/.unison"
+
 if [ "$FAILED" -eq 0 ]; then
-  echo "Test passed: state relocation adopts by presence, guards both sides, and contains the archive."
+  echo "Test passed: state relocation: per-side placement, no refusal before Stage D, archive contained."
   exit 0
 fi
 echo "Test FAILED"

@@ -45,7 +45,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.2.0"
+VERSION="v2.3.0"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -160,6 +160,18 @@ for container_file in "$VOLUME_PATH"/*; do
         run_cmd_with_optional_sudo false ln -s "$internal_dir" "$symlink_path"
       else
         info_msg "Symbolic link '$symlink_path' already exists."
+      fi
+      # The unison state directory, a SIBLING of the internal dir
+      # (inside the container, above the replica root), mirroring what
+      # create_veracrypt.sh does for a new container. Creating it does not
+      # relocate anything: vera sync relocates a side only once its state
+      # directory holds an archive (per-side placement), and
+      # `vera migrate-state` is what puts the archives there. Idempotent; a
+      # directory operation, so no sudo.
+      state_dir="$mount_point/.unison"
+      if [ ! -d "$state_dir" ]; then
+        info_msg "Creating unison state directory: $state_dir"
+        run_cmd_with_optional_sudo false mkdir -p "$state_dir"
       fi
     else
       warn_msg "No directory '$internal_dir' inside container. Skipping symlink."

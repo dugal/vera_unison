@@ -57,20 +57,29 @@ macFUSE, and sudo; see "Verify your installation" below).
 `vera --help` lists the subcommands; `vera <subcommand> --help` shows each
 one's flags.
 
+**Upgrading with existing containers?** Their Unison archives -- a plaintext
+index of every synced path -- are still in `~/.unison`, outside encryption.
+Once per machine that syncs, with the containers mounted, run
+`vera migrate-state --dry-run` and then `vera migrate-state` to move them
+inside. Until you do, `vera sync` keeps working and warns per container. See
+"Relocating Unison state into the container" below.
+
 ## Commands
 
 | Subcommand | Description |
 |---|---|
 | `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory |
-| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, and link `<base>/<name>` into the container |
+| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory |
 | `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
 | `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
 | `vera diag` | Read-only diagnostics: `sync` inspects vera sync's cached canonical tuple against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
+| `vera migrate-state` | Move each mounted container's Unison archives out of the plaintext Unison directory and into the container's own state directory; run once on every machine that syncs (see "Relocating Unison state into the container") |
 | `vera selftest` | Live-Unison sync smoke: drive a real sync on a throwaway volume and assert the seeded ignores are honoured (isolated, idempotent, no sudo). `--full` runs the whole create/mount/sync/unmount pipeline over a real encrypted container (needs VeraCrypt + macFUSE + sudo) |
 
 The flat names `vera-create`, `vera-mount`, `vera-unmount`, `vera-sync`,
 `vera-diag`, and `vera-selftest` also work as thin compatibility shims
-that route through `vera <subcommand>`.
+that route through `vera <subcommand>`. `vera migrate-state` is newer than
+the shims and has no flat name.
 
 ## Usage
 
@@ -476,100 +485,121 @@ side, and `vera sync -F` cannot reach it either. It is reachable as
 container *name* has to match across your machines -- usernames, `/Users` vs
 `/home`, and different mount directories do not have to.
 
-**Containers created by `vera create` already have it.** A container created
-by this version has the `.unison` directory from the start, and its first sync
-uses it. Nothing below applies to a new container.
+**Every container has the directory; it is relocated once its archives are
+in it.** `vera create` makes `.unison` for a new container, and `vera mount`
+makes it for every container it mounts, so the directory itself is always
+there and starts empty. `vera sync` decides placement **separately for each
+side** of a sync: a side uses the container's state directory once that holds
+an archive (`ar*`), and its usual Unison directory (`~/.unison`) otherwise. A
+container's first sync -- no earlier sync on record -- goes straight into the
+state directory, so a new container never touches `~/.unison` at all.
 
-**`vera sync` relocates a container when its state directory exists**, and
-otherwise behaves exactly as it always has. There is no flag and no global
-switch: you migrate one container at a time, and `vera sync` never creates the
-directory for you, because creating it is how you say you want this.
+#### Migrating existing containers
 
-#### Migrating an existing container
+An existing container's archives stay in `~/.unison` until you move them with
+`vera migrate-state`. Run it once on **every machine that syncs**, with the
+containers mounted:
 
-Do this **per machine, for every machine you sync this container between** --
-see footgun 2. Mount the container first.
+```bash
+vera migrate-state --dry-run     # show what would move; changes nothing
+vera migrate-state               # move it, confirming per container
+```
 
-1. Find the archive files belonging to this pair:
+It walks every mounted container under `$HOME` (`-c <name>`, repeatable,
+narrows the run; `--yes` skips the confirmations; a container that is not
+mounted is skipped and named). It finds a container's archives by reading the
+roots recorded at the top of each `ar*` file -- it never runs Unison -- so one
+run moves all of a container's archive sets: both local archives of an SSD
+pair, one per remote machine, and any left over from earlier pairings. Each
+`fp*` moves with its `ar*`. An archive it cannot positively tie to a
+container's current location is listed as `left in place` and not touched.
+SSD mode needs no separate run: `vera sync mySSD` keeps both archives of the
+pair in the home-side container, which is where the verb puts them.
 
-   ```bash
-   vera diag sync -r user@host        # or: vera diag sync mySSD
-   ```
+It creates a missing state directory, and leaves `~/.unison/vera-sync.prf`
+alone: `vera sync` seeds the container's own profile from it on the next run,
+so your customizations come along. If you have set a `backupdir`, move its
+contents yourself, or accept starting fresh.
 
-   The archives for the pair you are migrating are tagged `[matches cached
-   local_archive_hash]`. If there is no tag (you have not synced recently),
-   `unison vera-sync -showarchive -batch ~/<name> <the other root>` prints
-   `hashcode is <hash>` for each side, and the files are `ar<hash>` and
-   `fp<hash>`.
+The move is staged. Files are copied into `<state>/.migrate-staging`,
+compared, renamed into place, and only then removed from `~/.unison`. If a run
+is interrupted, run it again and it finishes. Until it does, `vera sync` skips
+that container -- `skipped: migration in progress`, or
+`skipped: remote migration in progress` when the unfinished run is on the far
+machine -- so no sync ever sees half a pair.
 
-2. Create the state directory and **move** -- not copy -- those files into it:
+**Order across machines.** Migrate the machine you sync from, then each
+machine it syncs to, then sync:
 
-   ```bash
-   mkdir -p ~/<name>/../.unison
-   mv ~/.unison/ar<hash> ~/.unison/fp<hash> ~/<name>/../.unison/
-   ```
-
-   Leave the profile alone; `vera sync` seeds the container's own copy from
-   `~/.unison/vera-sync.prf` on the next run, so your customizations come
-   along. If you have set a `backupdir`, move its contents too, or accept
-   starting fresh.
-
-3. Run `vera sync` as usual and confirm the placement:
+1. On the initiator, `vera migrate-state`. Under `Peers still to migrate` it
+   lists every remote machine that holds the other side of a pair it moved.
+2. On each of those machines, `vera migrate-state`.
+3. Sync as usual, and confirm the placement of both sides:
 
    ```bash
    vera diag sync -r user@host | grep placement
    # placement   relocated (in container, above the replica root)
    ```
 
-4. When every machine for this container is done, remove what is left behind:
+Any other order is safe too. Each side's archive is independent, so a sync
+where only one side has migrated still works. `vera sync` warns at the top of
+that container's sync, naming each side still on its plaintext Unison
+directory and `vera migrate-state`, and on a terminal asks
+`Skip '<name>' until it is migrated? [y/N]` -- Enter syncs. Under `-i` the
+question is folded into the usual prompt, and when input is not a terminal
+there is no question. The end-of-run summary marks the container
+`ok (needs migration: <sides>)`, for example
+`ok (needs migration: local, user@host)`, and a skip is recorded as
+`skipped: needs migration` without making the exit status non-zero. A future
+major release will refuse a side that is not migrated instead of warning, so
+migrate every machine before then.
 
-   ```bash
-   ls -l ~/.unison          # check what is still there and whose it is
-   rm ~/.unison/ar<hash> ~/.unison/fp<hash>
-   ```
+**Clean up the residue.** `vera migrate-state` unlinks what it moved; it does
+not overwrite the blocks, and FileVault is the control for that layer. On
+macOS, deleting also does **not** immediately remove the plaintext from local
+APFS snapshots -- those typically hold it for around 24 hours. Either wait for
+them to rotate, or list them with `tmutil listlocalsnapshots /` and remove
+them with `sudo tmutil deletelocalsnapshots <timestamp>`, noting that doing so
+gives up your local undo window. Whether your Time Machine destination also
+retains a copy is unestablished; if it does, the retention is Time Machine's
+own policy rather than 24 hours.
 
-   Deleting unlinks the file; it does not overwrite the blocks, and FileVault
-   is the control for that layer. On macOS, deleting also does **not**
-   immediately remove the plaintext from local APFS snapshots -- those
-   typically hold it for around 24 hours. Either wait for them to rotate or
-   remove them explicitly with `tmutil deletelocalsnapshots <timestamp>`,
-   noting that doing so gives up your local undo window. Whether your Time
-   Machine destination also retains a copy is unestablished; if it does, the
-   retention is Time Machine's own policy rather than 24 hours.
-
-   Do not delete the whole directory: it holds archives for every *other* pair
-   you sync, plus your seed template.
+Do not delete `~/.unison` wholesale afterwards: it still holds the archives
+for `-d` directories, anything the verb listed as `left in place`, and your
+seed template.
 
 #### Three things that go wrong
 
 1. **Pointing Unison at an empty archive directory is equivalent to deleting
    the archives.** With no archive, a file present on one side and absent on
    the other is indistinguishable from a new file, so deletions come back and
-   conflicts appear across the whole tree. That is why step 2 is a `mv`. If
-   you create the directory but do not move the files, `vera sync` refuses the
-   container and says so -- it does not sync and then explain.
+   conflicts appear across the whole tree. That is why `vera sync` never
+   points a side at an empty state directory once the container has synced
+   before -- it falls back to `~/.unison` and warns -- and why the move is
+   `vera migrate-state`'s job rather than a hand `mv`.
 
    A related signal: if Unison greets the next run with *"No archive files
-   were found for these roots"*, it did not find the archive you moved -- you
-   moved a different pair's files, or moved them somewhere else. That warning
-   is normal on a genuine first sync and is a red flag on a migration. Answer
-   `q` and check before letting it proceed. `vera sync`'s own refusal cannot
-   catch this one: it asks whether *any* archive is in the state directory,
-   not whether *this pair's* archive is, which is deliberate -- the precise
-   question needs the archive hash, and the project does not reimplement it.
+   were found for these roots"* on a container that has synced before, it did
+   not find the archive for this pair -- typically because files were moved
+   by hand, or the wrong ones. That warning is normal on a genuine first sync
+   and is a red flag after a migration. Answer `q` and run
+   `vera diag sync` before letting it proceed. `vera sync` cannot catch this
+   one itself: it asks whether *any* archive is in the state directory, not
+   whether *this pair's* is.
 
-2. **Every machine has to be migrated, and the one in front of you decides for
-   the other.** The side that starts the sync tells the other side where its
-   state lives, inline on the Unison command, so there is nothing to configure
-   on the far machine -- but its archives still have to be in the right place.
-   Until they are, `vera sync` refuses that container and names the host. In a
-   hub topology this is per node, not per pair.
+2. **Every machine has to be migrated, each by itself.** The side that starts
+   the sync tells the other side where its state lives, inline on the Unison
+   command, so there is nothing to configure on the far machine -- but it does
+   so only once the far machine's archives are in its state directory, and
+   only `vera migrate-state` run *on that machine* puts them there. In a hub
+   topology this is per node, not per pair.
 
 3. **An unmounted container's mount point is an ordinary writable
    directory.** Here that fails safe rather than silently: with the container
    unmounted, `~/<name>` is a dangling symlink, so the state path does not
-   exist and cannot be created -- nothing is written in the clear. It stays
-   worth knowing if you point `backupdir` or `logfile` somewhere by hand.
+   exist and cannot be created -- nothing is written in the clear, and
+   `vera migrate-state` skips the container. It stays worth knowing if you
+   point `backupdir` or `logfile` somewhere by hand.
 
 #### The log and the backups are placed separately
 
@@ -671,7 +701,7 @@ and the same machine can play different roles for different peers:
 | Unison backups (only if you set `backup`) | yes | yes | Contents of replaced files | Inside the container with the archives, unless `backupdir` points elsewhere (`vera sync` warns) |
 | `unison.log` | yes | no | Every sync action, with full paths | Off in the seeded baseline (`log = false`) |
 | `vera-sync.prf` | yes | no | Your ignore rules -- and any `ignore = Path {...}` line Unison appended when you pressed `I` at a prompt | Per-container copy inside the container once relocated |
-| `~/.vera-sync/last-sync.*` | yes | no | Container names, peer user/host/port, last-sync times | Unchanged (used by `vera diag sync`) |
+| `~/.vera-sync/last-sync.*` | yes | no | Container names, the last target each synced with (SSD path or peer user/host/port), last-sync times | Unchanged, and not moved by `vera migrate-state` (used by `vera sync` and `vera diag sync`; see "What stays, by design") |
 | `~/volume/<name>` | yes | yes | Container names, exact sizes, mtimes | Unchanged -- the file *is* the container |
 | `~/mount/<name>`, `~/<name>` | yes | yes | Container names | Unchanged -- the layout contract |
 | Shell history | yes | no | Your `vera` invocations | Not vera's to manage |
@@ -687,8 +717,9 @@ initiator adds, which is the hub case below.
 1. Make sure logging is off. A profile seeded by an older version does not
    have `log = false`; `vera diag profile` names what yours is missing. Then
    delete the old log -- see "If you already have a profile" above.
-2. Relocate each container's Unison state into the container -- see
-   "Relocating Unison state into the container" above.
+2. Relocate each container's Unison state into the container with
+   `vera migrate-state` -- see "Relocating Unison state into the container"
+   above.
 3. Check the old plaintext `~/.unison/vera-sync.prf` for `ignore = Path {...}`
    lines. Unison writes one each time you press `I` (ignore this path) at a
    reconciliation prompt, and each names a real path inside a container.
@@ -701,14 +732,17 @@ initiator adds, which is the hub case below.
    grep -n '^ignore = Path' ~/.unison/vera-sync.prf
    ```
 
-**On every responder:** the archives are the residue. A responder's Unison
-state is placed **by whichever machine initiates against it** -- the initiator
-passes the location on the Unison command line -- so a responder is protected
-exactly when every peer that syncs to it is relocated for that container. Its
-owner has no setting on the responder that enforces this today. Migrate the
-responder's archives as part of migrating each initiator that talks to it;
-until both sides are done, `vera sync` refuses the container and names the
-host, rather than letting one side start from an empty archive.
+**On every responder:** the archives are the residue. Run
+`vera migrate-state` on the responder itself; that is the only thing that
+moves its archives. A responder's Unison state is then placed **by whichever
+machine initiates against it** -- the initiator checks the responder's state
+directory and, once the archives are there, passes that location on the
+Unison command line, whether or not the initiator has migrated its own side.
+Until you migrate it, the responder keeps using its plaintext Unison directory
+and `vera sync` on the initiator warns, naming the host. Its owner has no
+setting on the responder that enforces this: an initiator running a version
+older than v2.3.0 does not check, and dictates the in-container location only
+when it has migrated itself.
 
 **On a hub:** both of the above, once per peer relationship. A hub is usually
 the machine with the most residue, and often not the one you think of as at
@@ -728,11 +762,13 @@ laptop  --vera sync -r-->  desktop  --vera sync -r-->  mini
   `ignore = Path` check.
 - **Desktop (hub):** responder archives for the laptop pair *and* initiator
   log, profile, cache and archives for the desktop-mini pair. Needs
-  everything the laptop needs, and its laptop-pair archives only move when
-  the laptop is relocated, because the laptop is the one that places them.
+  everything the laptop needs. One `vera migrate-state` run on the desktop
+  moves both sets -- its responder archives for the laptop pair and its
+  initiator archives for the mini pair -- because the verb works per
+  container, not per pair.
 - **Mini (responder):** archives only -- no log, no profile, no cache. Needs
-  no logging change at all, but its archives move only when the desktop
-  relocates the desktop-mini pair.
+  no logging change at all, but still needs its own `vera migrate-state`
+  run; the desktop then tells it to use them.
 
 Measured on a real deployment of this shape before relocation, the hub held
 the largest archive footprint of the three, and the pure responder held
@@ -744,9 +780,19 @@ secures the least-affected machine.
 - **Container files, mount points and mount symlinks** reveal container
   *names*. That is the layout every command depends on; choose names that are
   not topic-revealing if this matters to you.
-- **`~/.vera-sync/last-sync.*`** names containers and their peer. It is small
-  and diagnostic-only, and removing it would cost `vera diag sync` its
-  fidelity.
+- **`~/.vera-sync/last-sync.*`** names containers and the target each one
+  last synced with. `vera migrate-state` does not move it. It is small, and
+  `vera sync` uses it, together with the archives themselves, to tell a
+  container that has never synced from one that has not been migrated yet.
+  A container counts as previously synced if it has a record, or if an
+  archive in the plaintext Unison directory names it, so losing the record
+  does not send an un-migrated container to an empty state directory.
+  Deleting it is still not useful: `vera diag sync` loses its history, and
+  the container names are also in `~/volume`. It holds only the most recent target, so a container
+  that alternates between an SSD and a remote machine reports "Sync target
+  ... differs from the last recorded sync" on every switch; that is
+  expected. A future release is planned to move it into the container, one
+  record per target.
 - **`-d` directories** are plain directories, not containers, so their Unison
   state stays in `~/.unison` (see "Extra directories" above).
 - **Operating-system caches** -- macOS QuickLook thumbnails, Spotlight, APFS
@@ -789,13 +835,20 @@ The cases you may hit:
   instead of waiting. `vera sync -r` now gives ssh a stderr of its own. If you
   see the error on an older version, `vera sync -q` avoids it by suppressing
   the listing.
-- **Half-migrated Unison state.** For a relocated container, `vera sync`
-  skips the container (`skipped: half-migrated state dir` or
-  `skipped: remote not relocated`) when its state directory holds no archive
-  while the old `~/.unison` location still does, on either side -- syncing
+- **Un-migrated Unison state.** A container whose archives are still in the
+  plaintext Unison directory, on either side, syncs as before against those
+  archives. `vera sync` warns, naming the side and `vera migrate-state`, offers
+  to skip it, and marks it `ok (needs migration: <sides>)` in the summary.
+  It does not point a side at an empty state directory, because syncing
   against an empty archive would resurrect deletions across the whole tree.
-  Finish the move in "Relocating Unison state into the container". `-X`
-  bypasses the remote half.
+  It skips the container, exiting non-zero, in two cases only: a
+  `vera migrate-state` run on it is unfinished on either side
+  (`skipped: migration in progress`, `skipped: remote migration in
+  progress`) -- re-run `vera migrate-state -c <name>` there -- or it cannot
+  read where the far machine keeps that container's archives
+  (`skipped: remote state probe failed`), where guessing could point the far
+  side at an empty archive. `-X` skips the far-side checks. See "Relocating
+  Unison state into the container".
 - **Forced recovery is explicit.** `vera sync -F <side>` overwrites the
   losing side unconditionally and makes you type the winning-side keyword
   at a per-volume prompt; it cannot run under `-q`. Use it only after one

@@ -16,7 +16,7 @@
 # opt/bin/vera into the Cellar).
 #
 
-VERSION="v2.2.0"
+VERSION="v2.3.0"
 
 usage() {
   cat <<'EOF'
@@ -28,6 +28,7 @@ Subcommands:
   unmount    Unmount all VeraCrypt containers under a base directory
   sync       Synchronize home dirs to an SSD or a remote host
   diag       Read-only diagnostics for sync state and profile drift
+  migrate-state  Move each container's unison archives into the container
   selftest   Self-contained live-unison smoke test on a throwaway volume
 
 Run 'vera <subcommand> --help' for subcommand-specific usage.
@@ -77,6 +78,7 @@ case "${1:-}" in
   sync)     shift; dispatch sync     sync_volumes.sh       "$@" ;;
   diag)     shift; dispatch diag     vera_diag.sh          "$@" ;;
   selftest) shift; dispatch selftest selftest_veracrypt.sh "$@" ;;
+  migrate-state) shift; dispatch migrate-state migrate_state.sh "$@" ;;
   *)
     echo "Error: unknown subcommand '$1'" >&2
     usage >&2
