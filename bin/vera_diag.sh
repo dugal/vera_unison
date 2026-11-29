@@ -95,7 +95,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.3.0"
+VERSION="v2.3.1"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -167,27 +167,33 @@ print_container_diag() {
   echo
 
   echo "Cached tuple ($cache_file):"
+  # The record is written only by the node that INITIATES a sync, so
+  # a node that only responds never has one. Placement does not depend on it
+  # (container_state_relocated reads the archives themselves), so report
+  # everything else and skip only the comparisons against the record.
+  local has_cache=true
+  local cached_local_root="" cached_remote_spec="" cached_unison_ver=""
+  local cached_local_hash="" cached_remote_hash="" cached_ts=""
   if [ ! -f "$cache_file" ]; then
-    echo "  (no cached tuple -- container has not yet been synced by vera-sync)"
+    has_cache=false
+    echo "  (no cached tuple on this node -- normal on a node that only responds to syncs; cache comparisons skipped)"
     echo
-    return 0
+  else
+    cached_local_root=$(get_cached_field "$name" "canonical_local_root")
+    cached_remote_spec=$(get_cached_field "$name" "canonical_remote_spec")
+    cached_unison_ver=$(get_cached_field "$name" "unison_version")
+    cached_local_hash=$(get_cached_field "$name" "local_archive_hash")
+    cached_remote_hash=$(get_cached_field "$name" "remote_archive_hash")
+    cached_ts=$(get_cached_field "$name" "last_success_timestamp")
+    printf '  %-24s %s\n' "canonical_local_root"    "$cached_local_root"
+    printf '  %-24s %s\n' "canonical_remote_spec"   "$cached_remote_spec"
+    printf '  %-24s %s\n' "profile_name"            "vera-sync"
+    printf '  %-24s %s\n' "unison_version"          "$cached_unison_ver"
+    printf '  %-24s %s\n' "local_archive_hash"      "${cached_local_hash:-<empty>}"
+    printf '  %-24s %s\n' "remote_archive_hash"     "${cached_remote_hash:-<empty>}"
+    printf '  %-24s %s\n' "last_success_timestamp"  "$cached_ts"
+    echo
   fi
-  local cached_local_root cached_remote_spec cached_unison_ver
-  local cached_local_hash cached_remote_hash cached_ts
-  cached_local_root=$(get_cached_field "$name" "canonical_local_root")
-  cached_remote_spec=$(get_cached_field "$name" "canonical_remote_spec")
-  cached_unison_ver=$(get_cached_field "$name" "unison_version")
-  cached_local_hash=$(get_cached_field "$name" "local_archive_hash")
-  cached_remote_hash=$(get_cached_field "$name" "remote_archive_hash")
-  cached_ts=$(get_cached_field "$name" "last_success_timestamp")
-  printf '  %-24s %s\n' "canonical_local_root"    "$cached_local_root"
-  printf '  %-24s %s\n' "canonical_remote_spec"   "$cached_remote_spec"
-  printf '  %-24s %s\n' "profile_name"            "vera-sync"
-  printf '  %-24s %s\n' "unison_version"          "$cached_unison_ver"
-  printf '  %-24s %s\n' "local_archive_hash"      "${cached_local_hash:-<empty>}"
-  printf '  %-24s %s\n' "remote_archive_hash"     "${cached_remote_hash:-<empty>}"
-  printf '  %-24s %s\n' "last_success_timestamp"  "$cached_ts"
-  echo
 
   # The state directory is per container when relocation is
   # in effect, so the dir reported here is resolved by the same rule vera-sync
@@ -314,11 +320,20 @@ print_container_diag() {
     echo "  - cached local_archive_hash is '$cached_local_hash' but no ar$cached_local_hash file exists locally."
     any_finding=true
   fi
-  if [ -z "$cached_local_hash" ] && [ -n "$local_archives" ]; then
+  # With no record, say whether this node has ever synced the
+  # container at all -- no archive here, in its state directory or naming it
+  # from the default one, means it has not, in either direction.
+  if [ "$has_cache" = false ] && [ "$is_container" = true ] \
+     && [ "$(archive_count "$state_dir")" -eq 0 ] \
+     && ! legacy_archive_names_container "$name"; then
+    echo "  - never synced on this node: no archive here names this container. Its first sync uses the state directory."
+    any_finding=true
+  fi
+  if [ "$has_cache" = true ] && [ -z "$cached_local_hash" ] && [ -n "$local_archives" ]; then
     echo "  - cached local_archive_hash is empty but local ar* archives exist; log gap from a prior capture."
     any_finding=true
   fi
-  if [ -n "$host" ] && [ -z "$cached_remote_hash" ] && [ -n "$remote_archives" ]; then
+  if [ "$has_cache" = true ] && [ -n "$host" ] && [ -z "$cached_remote_hash" ] && [ -n "$remote_archives" ]; then
     echo "  - cached remote_archive_hash is empty but the remote has ar* archives; log gap from a prior capture (possibly a unison-dir asymmetry; rerun vera-sync once to repopulate)."
     any_finding=true
   fi
@@ -333,7 +348,11 @@ print_container_diag() {
     any_finding=true
   fi
   if [ "$any_finding" = false ]; then
-    echo "  (none -- cache and on-disk state are consistent)"
+    if [ "$has_cache" = true ]; then
+      echo "  (none -- cache and on-disk state are consistent)"
+    else
+      echo "  (none -- no sync record on this node to compare against)"
+    fi
   fi
   echo
 }

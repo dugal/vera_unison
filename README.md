@@ -246,9 +246,11 @@ drift (empty cached hash with archives present on disk, cached hash
 not matching any on-disk archive, mismatched local/remote
 Unison-dirs, etc.) with enough context to act on.
 
-`vera diag sync` also reports each container's placement (`relocated` or
-`legacy`) and whether either migration guard would make `vera sync` refuse
-it. `vera diag profile` compares the global seed template and each mounted
+`vera diag sync` also reports each container's placement: `relocated`,
+`legacy` (not migrated yet, so `vera sync` warns), or migration in progress
+(`vera sync` skips it). Placement is read from the archives themselves, so it
+works on a machine that only ever receives syncs and so keeps no sync
+records; there the cache comparisons are skipped. `vera diag profile` compares the global seed template and each mounted
 container's `vera-sync.prf` against the current baseline and prints the
 exact lines a profile is missing. It writes nothing and always exits 0, and
 an unmounted container is reported as unreadable rather than clean.

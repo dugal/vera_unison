@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [v2.3.1] - 2026-11-29
+
+### Fixed
+- Fixed `vera diag sync` reporting nothing on a machine that only receives syncs. With no `~/.vera-sync/last-sync.<name>` record it stopped at "no cached tuple", before the placement line, unison dir and archive listing. It now reports all of those, skips only the comparisons against the record, and names a container no archive on the machine refers to as never synced there.
+
 ## [v2.3.0] - 2026-11-29
 
 ### Added
