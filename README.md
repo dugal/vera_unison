@@ -518,6 +518,17 @@ container's current location is listed as `left in place` and not touched.
 SSD mode needs no separate run: `vera sync mySSD` keeps both archives of the
 pair in the home-side container, which is where the verb puts them.
 
+One pairing is deliberately left where it is: a container on this machine
+that another machine syncs into from a plain directory with `vera sync -d`
+(say a cloud-storage folder on a laptop, synced into a container here). The
+machine that starts those syncs only points this one at the container's state
+directory when its own side is a container too, so moving that archive would
+make the next sync from there fail with Unison's *"inconsistent state"*. Such
+an archive is listed as `left in place`, naming the other machine's root, and
+the container's other archives still move. This is temporary: a later release
+lets `vera sync` handle that pairing, and `vera migrate-state` will then move
+it.
+
 It creates a missing state directory, and leaves `~/.unison/vera-sync.prf`
 alone: `vera sync` seeds the container's own profile from it on the next run,
 so your customizations come along. If you have set a `backupdir`, move its

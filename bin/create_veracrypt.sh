@@ -41,7 +41,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.3.1"
+VERSION="v2.3.2"
 
 # Default variables
 VOLUME_DIR="volume"

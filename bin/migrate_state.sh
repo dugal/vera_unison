@@ -23,6 +23,10 @@
 #   - Refuses to move what it cannot positively identify: an unreadable
 #     header, or one that names the container but not its current root, is
 #     reported and left in place.
+#   - Leaves a mixed pair in place (temporary, until vera sync can relocate the far side of such a pairing): an
+#     archive whose other root is not container-shaped (<...>/<name>/<name>)
+#     belongs to a pair synced from a `-d` plain directory, whose initiator
+#     never points this node at the state directory.
 #   - Staged, verified move: copy into <state>/.migrate-staging, compare,
 #     rename into place (fp* before ar*, signals held off), and only then
 #     unlink the sources (fp* before ar*). While the staging directory
@@ -79,7 +83,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.3.1"
+VERSION="v2.3.2"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -256,6 +260,24 @@ plan_container() {
     local rh="${AR_RH[i]}" rp="${AR_RP[i]}"
     if header_fields_name_root "$rh" "$rp" "${AR_H1[i]}" "${AR_P1[i]}" \
          "${AR_H2[i]}" "${AR_P2[i]}" "$P_ROOT"; then
+      # Mixed-pair guard (a stopgap until vera sync handles such pairings). The pair's other
+      # root must be container-shaped -- <mount>/<name>/<name>, the layout
+      # `vera mount` leaves on every node and on an SSD. Otherwise the pair
+      # is synced from a host whose side is a `-d` plain directory, and
+      # `vera sync` there never points this node at the state directory, so
+      # moving the archive breaks the pair (unison: "inconsistent state").
+      # A planned change makes `vera sync` dictate the peer's placement for `-d`
+      # initiators; it removes this guard.
+      local oh op
+      if [ "${AR_H1[i]}" = "$rh" ] && [ "${AR_P1[i]}" = "$P_ROOT" ]; then
+        oh="${AR_H2[i]}"; op="${AR_P2[i]}"
+      else
+        oh="${AR_H1[i]}"; op="${AR_P1[i]}"
+      fi
+      if [[ "$op" != */"$name"/"$name" ]]; then
+        P_SUSPECT+=("${AR_FILE[i]}: other root //$oh/$op is not a container mount; moving it would break syncs started from $oh with -d")
+        continue
+      fi
       hash="${AR_FILE[i]#ar}"
       if [ -e "$SRC_REAL/lk$hash" ]; then
         P_STATUS="fail: unison lock '$SRC_REAL/lk$hash' present (is unison running?)"

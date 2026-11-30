@@ -313,7 +313,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v2.3.1"
+VERSION="v2.3.2"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.

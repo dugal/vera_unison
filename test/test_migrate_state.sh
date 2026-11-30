@@ -356,6 +356,64 @@ rm -rf "$H/.unison"
 out=$(run_migrate --yes); rc=$?
 [ "$rc" -eq 0 ] && pass "no unison directory at all: exit 0" || fail "missing unison dir exited $rc: $out"
 
+#############################################################################
+# 9. Mixed pairs (a stopgap until vera sync handles such pairings): an archive whose other root is
+#    not container-shaped is left in place with its fp and reported; the
+#    same container's container-peer archive still moves; not a failure.
+#    The SSD pair (other root /Volumes/SSD/mount/alpha/alpha) and the remote
+#    container pair are covered by alpha_fully_moved in sections 3-7.
+#############################################################################
+setup_mixed() {
+  setup
+  mount_container eps
+  E="$H/mount/eps/eps"
+  OD="/Users/dougtech/Library/CloudStorage/OneDrive-example"
+  make_ar "$U/ar88ee" "$HOSTN" "$E" "laptop" "$OD" "$HOSTN" "$E"
+  make_fp "$U/fp88ee"
+  make_ar "$U/ar99ee" "$HOSTN" "$E" "$HOSTN" "$E" "mini" "/Users/test/mount/eps/eps"
+  make_fp "$U/fp99ee"
+  cp -p "$U"/ar88ee "$U"/fp88ee "$U"/ar99ee "$U"/fp99ee "$ORIG/"
+}
+
+setup_mixed
+before=$(snapshot)
+out=$(run_migrate -c eps --dry-run); rc=$?
+after=$(snapshot)
+if [ "$rc" -eq 0 ] && [ "$before" = "$after" ] \
+   && grep -q "left in place  ar88ee: other root //laptop/$OD is not a container mount" <<< "$out" \
+   && grep -q "move    ar99ee" <<< "$out" \
+   && ! grep -q "move    ar88ee" <<< "$out" && ! grep -q "move    fp88ee" <<< "$out"; then
+  pass "mixed pair: --dry-run reports it left in place (naming the peer root), plans the container pair, changes nothing"
+else
+  fail "mixed-pair dry-run wrong (rc=$rc): $out"
+fi
+
+out=$(run_migrate -c eps --yes); rc=$?
+if [ "$rc" -eq 0 ] && same_bytes "$H/.unison/ar88ee" && same_bytes "$H/.unison/fp88ee" \
+   && [ ! -e "$H/mount/eps/.unison/ar88ee" ] && [ ! -e "$H/mount/eps/.unison/fp88ee" ] \
+   && same_bytes "$H/mount/eps/.unison/ar99ee" && same_bytes "$H/mount/eps/.unison/fp99ee" \
+   && [ ! -e "$H/.unison/ar99ee" ] && summary_line "$out" eps | grep -q "^  migrated"; then
+  pass "mixed pair: ar/fp stay in the unison dir; the container pair moves; outcome migrated, exit 0"
+else
+  fail "mixed-pair run wrong (rc=$rc): $out"; ls -la "$H/.unison" "$H/mount/eps/.unison"
+fi
+if ! grep -q "laptop holds the other side" <<< "$out" && grep -q "mini holds the other side of 'eps'" <<< "$out"; then
+  pass "mixed pair: its host is not reported as a peer to migrate"
+else
+  fail "mixed-pair peer report wrong: $out"
+fi
+
+# Only a mixed pair: nothing moves, still not a failure.
+setup_mixed
+rm -f "$H/.unison/ar99ee" "$H/.unison/fp99ee"
+out=$(run_migrate -c eps --yes); rc=$?
+if [ "$rc" -eq 0 ] && same_bytes "$H/.unison/ar88ee" && same_bytes "$H/.unison/fp88ee" \
+   && ! summary_line "$out" eps | grep -q "^  fail"; then
+  pass "a container with only a mixed pair moves nothing and does not fail ($(summary_line "$out" eps | sed 's/^ *//'))"
+else
+  fail "mixed-only container wrong (rc=$rc): $out"
+fi
+
 if [ "$FAILED" -ne 0 ]; then
   echo "Test failed: vera migrate-state"
   exit 1

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [v2.3.2] - 2026-11-30
+
+### Fixed
+- Fixed `vera migrate-state` breaking a pairing that another machine syncs into one of this machine's containers from a plain directory with `vera sync -d` (for example a cloud-storage folder on a laptop). The machine that starts those syncs only tells this one where the container's state directory is when its own side is a container too, so after the move this machine kept looking in its plaintext Unison directory, and the next sync from the other machine failed with Unison's "inconsistent state" (exit 3). Nothing was copied, but the pairing stayed broken until the archive was moved back by hand. `vera migrate-state` now moves an archive only when the other root it pairs with is a container mount (a path ending `/<name>/<name>`). Any other archive is listed as `left in place`, naming the other machine's root. The container's remaining archives still move, and the run does not count it as a failure. This is a stopgap: a later release will make `vera sync` handle such pairings, and `vera migrate-state` will then move these archives too.
+
 ## [v2.3.1] - 2026-11-29
 
 ### Fixed
