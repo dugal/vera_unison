@@ -27,7 +27,7 @@ h3=$("$VERA"); r3=$?
   || fail "--help, -h, and bare vera printed different text"
 echo "$h1" | grep -q "Usage: vera <subcommand>" \
   || fail "top-level usage line missing from vera --help"
-for sub in create mount unmount sync diag selftest migrate-state; do
+for sub in create mount unmount sync diag selftest migrate-state clean; do
   echo "$h1" | grep -q "^  $sub " \
     || fail "subcommand '$sub' missing from vera --help"
 done
@@ -61,7 +61,7 @@ d1=$(./bin/vera-diag --version); d2=$("$VERA" diag --version)
 
 # 5. vera <sub> --help reaches the underlying script's help, exit 0, and
 #    shows the routed program name.
-for sub in create mount unmount sync diag selftest migrate-state; do
+for sub in create mount unmount sync diag selftest migrate-state clean; do
   ho=$("$VERA" "$sub" --help 2>&1); hrc=$?
   [ "$hrc" -eq 0 ] || fail "vera $sub --help exited $hrc (want 0)"
   echo "$ho" | grep -q "vera $sub" \

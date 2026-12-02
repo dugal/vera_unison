@@ -155,6 +155,70 @@ else
   fail "record-present path regressed"; echo "$out"
 fi
 
+# 7. Placement follows the root kind, as vera sync decides it. A `-d`
+#    symlink into a plain tree (cloud) and a symlink to a container that is
+#    not mounted here (gone) are not container sides: no "not migrated".
+mkdir -p "$TEST_DIR/cloudstore/cloud"
+ln -s "$TEST_DIR/cloudstore/cloud" "$H/cloud"
+ln -s "$H/mount/gone/gone" "$H/gone"
+for n in cloud gone; do
+  out=$(run_diag "$n")
+  if grep -qF "does not resolve into a mounted container here" <<< "$(local_section "$out")" \
+     && ! grep -qF "not migrated" <<< "$out"; then
+    pass "symlink not into a mount ($n): plaintext placement, no migration finding"
+  else
+    fail "symlink not into a mount ($n) misreported"; echo "$out"
+  fi
+done
+
+# 8. The peer's placement follows the PEER's root kind. Here the
+#    local side is a migrated container and the peer's root is a plain
+#    directory: no "not migrated on peer" finding, no state probe.
+SSH_LOG="$TEST_DIR/ssh.log"
+cat > "$BIN/ssh" <<MOCK
+#!/usr/bin/env bash
+cmd=""; for cmd; do :; done
+printf '%s\n' "--- \$cmd" >> "$SSH_LOG"
+case "\$cmd" in
+  *"vk=other"*) echo "\${MOCK_KIND:-dir} \${MOCK_VAULT:-none} 1 0 \${MOCK_VLM:-0}"; exit 0 ;;
+  *"migrate-staging"*) echo "\${MOCK_SSH_REPLY:-1 0 4}"; exit 0 ;;
+  *"if [ -n"*) echo "/home/peer/.unison"; exit 0 ;;
+  *"path="*"'vera-state/../.unison'"*) echo "/home/peer/mount/vera-state/.unison"; exit 0 ;;
+  *) exit 0 ;;
+esac
+MOCK
+chmod +x "$BIN/ssh"
+: > "$SSH_LOG"
+out=$(MOCK_KIND=dir run_diag -r peer migrated)
+if grep -qF "plain directory on peer, not a container" <<< "$out" \
+   && ! grep -qF "not migrated on peer" <<< "$out" \
+   && ! grep -qF "ex=1; sc=" "$SSH_LOG"; then
+  pass "peer root is a plain directory: reported as such, not as un-migrated"
+else
+  fail "plain-directory peer misreported"; echo "$out"
+fi
+# A plain peer with a mounted state vault reports the vault, and one
+# whose legacy dir still names its root reports "not migrated".
+out=$(MOCK_KIND=dir MOCK_VAULT=link run_diag -r peer migrated)
+if grep -qF "vault (plain directory on peer; state in its state vault)" <<< "$out"; then
+  pass "plain peer with a mounted vault: reported as vault"
+else
+  fail "plain peer with a vault misreported"; echo "$out"
+fi
+out=$(MOCK_KIND=dir MOCK_VAULT=link MOCK_VLM=1 run_diag -r peer migrated)
+if grep -qF "plain directory not migrated; run 'vera migrate-state' on peer" <<< "$out"; then
+  pass "plain peer with a vault and a legacy archive: reported as not migrated"
+else
+  fail "plain peer lagging misreported"; echo "$out"
+fi
+# ...and a `-d` plain side here with a container peer is still probed.
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 4 0 1" run_diag -r peer cloud)
+if grep -qF "not migrated on peer" <<< "$out"; then
+  pass "plain side here, container peer: the peer's placement is probed"
+else
+  fail "container peer of a plain side not probed"; echo "$out"
+fi
+
 if [ "$FAILED" -eq 0 ]; then
   echo "Test passed: vera diag sync reports placement without a sync record."
   exit 0

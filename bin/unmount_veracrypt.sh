@@ -38,7 +38,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.3.2"
+VERSION="v2.4.0"
 
 INTERACTIVE=false
 NOEJECT=false
@@ -79,6 +79,19 @@ info_msg "Unmounting VeraCrypt containers from '$BASE_DIR'..."
 
 MOUNTED_VOLUMES=$(veracrypt --text --list 2>/dev/null | grep "$BASE_DIR" | awk '{print $2}')
 
+# The state vault is dismounted LAST, so it stays up until every
+# container whose sync could need it is down.
+_others="" _vault=""
+for _v in $MOUNTED_VOLUMES; do
+  _b="$(basename "$_v")"
+  if is_vault_name "${_b%.*}"; then
+    _vault="$_vault$_v"$'\n'
+  else
+    _others="$_others$_v"$'\n'
+  fi
+done
+MOUNTED_VOLUMES="$(printf '%s%s' "$_others" "$_vault")"
+
 if [ -z "$MOUNTED_VOLUMES" ]; then
   info_msg "No VeraCrypt containers currently mounted from '$BASE_DIR'."
   # Possibly still eject if not -l or -n
@@ -93,14 +106,18 @@ else
   echo
 fi
 
-ALL_UNMOUNTED=true
+# A declined prompt and a failed dismount are different outcomes.
+# Declining leaves a container mounted by the operator's choice (exit 0); a
+# failed dismount is an error (exit 1). Either one keeps the SSD attached.
+DECLINED=""
+FAILED=false
 
 for mount_point in $MOUNTED_VOLUMES; do
   if [ "$INTERACTIVE" = true ]; then
     read -p "Unmount container at '$mount_point'? (y/n) " response
     if [[ ! "$response" =~ ^[Yy]$ ]]; then
       info_msg "Skipping '$mount_point'."
-      ALL_UNMOUNTED=false
+      DECLINED="$DECLINED $mount_point"
       continue
     fi
   fi
@@ -109,25 +126,35 @@ for mount_point in $MOUNTED_VOLUMES; do
   run_cmd_with_optional_sudo true veracrypt --text --dismount "$mount_point"
   if [ $? -ne 0 ]; then
     error_msg "Failed to unmount '$mount_point'."
-    ALL_UNMOUNTED=false
+    FAILED=true
   fi
   echo
 done
 
+if [ -n "$DECLINED" ]; then
+  info_msg "Left mounted at your request:$DECLINED"
+fi
+
 # Eject if appropriate
 if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
-  if [ "$ALL_UNMOUNTED" = true ]; then
+  if [ "$FAILED" = true ]; then
+    error_msg "One or more containers failed to unmount. Skipping SSD ejection."
+    exit 1
+  elif [ -n "$DECLINED" ]; then
+    info_msg "Containers remain mounted; not ejecting SSD '$SSD_NAME'."
+  else
     info_msg "Ejecting SSD '$SSD_NAME'..."
     run_cmd_with_optional_sudo false diskutil eject "$BASE_DIR"
-  else
-    error_msg "One or more containers remain. Skipping SSD ejection."
-    exit 1
   fi
 else
   if [ "$LOCALHOST" = true ]; then
     info_msg "Localhost mode: skipping SSD ejection."
   elif [ "$NOEJECT" = true ]; then
     info_msg "No-eject option specified."
+  fi
+  if [ "$FAILED" = true ]; then
+    error_msg "One or more containers failed to unmount."
+    exit 1
   fi
 fi
 

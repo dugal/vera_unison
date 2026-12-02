@@ -45,7 +45,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.3.2"
+VERSION="v2.4.0"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -97,7 +97,9 @@ if [ -z "$SSD_NAME" ]; then
   info_msg "No SSD name given; using \$HOME as base directory."
   BASE_DIR="$HOME"
 else
-  BASE_DIR="/Volumes/$SSD_NAME"
+  # VERA_SYNC_VOLUMES_DIR overrides /Volumes (test-only, the same seam as
+  # vera sync), so SSD mode can run against a scratch tree.
+  BASE_DIR="${VERA_SYNC_VOLUMES_DIR:-/Volumes}/$SSD_NAME"
   if [ ! -d "$BASE_DIR" ]; then
     error_msg "SSD '$SSD_NAME' is not mounted at '$BASE_DIR'."
     exit 1
@@ -119,8 +121,27 @@ if [ ! -d "$MOUNT_PATH" ]; then
   run_cmd_with_optional_sudo false mkdir -p "$MOUNT_PATH"
 fi
 
-# Iterate over containers
+# The state vault is mounted FIRST. A plain repo is skipped while
+# the vault is unmounted, so it has to be up before anything else is.
+# D2: never on an SSD -- SSD mode runs one local unison whose state is on the
+# home side, so a vault there would never be read.
+CONTAINER_FILES=()
 for container_file in "$VOLUME_PATH"/*; do
+  [ -f "$container_file" ] || continue
+  _b="$(basename "$container_file")"
+  if is_vault_name "${_b%.*}"; then
+    if [ -n "$SSD_NAME" ]; then
+      warn_msg "Skipping '$container_file': the state vault belongs under \$HOME, never on an SSD."
+      continue
+    fi
+    CONTAINER_FILES=("$container_file" ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"})
+  else
+    CONTAINER_FILES+=("$container_file")
+  fi
+done
+
+# Iterate over containers
+for container_file in ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"}; do
   if [ ! -f "$container_file" ]; then
     continue
   fi

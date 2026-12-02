@@ -387,7 +387,7 @@ verify-publish:
 # $(LIBEXECDIR) under bare subcommand names; $(BINDIR) carries the vera
 # dispatcher plus the six vera-* shims (copied verbatim -- neither
 # sources lib/common.sh, so no inline-lib pass is needed for them).
-# migrate-state has no vera-* shim: the shims exist only for names
+# migrate-state and clean have no vera-* shim: the shims exist only for names
 # that predate the v2.0.0 dispatcher.
 build: stamp
 	@mkdir -p $(BINDIR) $(LIBEXECDIR)
@@ -398,9 +398,10 @@ build: stamp
 	scripts/inline-lib bin/vera_diag.sh          lib/common.sh > $(LIBEXECDIR)/diag
 	scripts/inline-lib bin/selftest_veracrypt.sh lib/common.sh > $(LIBEXECDIR)/selftest
 	scripts/inline-lib bin/migrate_state.sh      lib/common.sh > $(LIBEXECDIR)/migrate-state
+	scripts/inline-lib bin/clean_state.sh        lib/common.sh > $(LIBEXECDIR)/clean
 	cp bin/ssh_private_stderr.sh $(LIBEXECDIR)/ssh-private-stderr
 	cp bin/vera bin/vera-create bin/vera-mount bin/vera-unmount bin/vera-sync bin/vera-diag bin/vera-selftest $(BINDIR)/
-	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/migrate-state $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
+	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/migrate-state $(LIBEXECDIR)/clean $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
 
 $(TEST_ENV):
 	echo "#!/bin/bash" > $(TEST_ENV)

@@ -106,6 +106,27 @@ ensure_unison_profile() {
   fi
 }
 
+# True when this node's root for <name> is a mounted container.
+#
+# A discovered container (not `-d`) is the mount symlink by construction --
+# it came from veracrypt's mounted list, and check_vc_symlink_local refuses
+# it otherwise -- so the symlink test is enough, as before.
+#
+# A `-d` name needs more than a symlink: `-d foo` may be a user's own symlink
+# into a plain tree (a cloud-storage folder, say), and treating that as a
+# container would report it as needing a migration that `vera migrate-state`
+# never performs, on every run. So a `-d` name counts as a container only
+# when $HOME/<name> resolves to <mount_point>/<name> for a mount point in
+# veracrypt's local list whose basename is <name> -- the layout `vera mount`
+# creates, and the only one whose `$HOME/<name>/..` lands inside the
+# container. That is also the root shape `vera migrate-state` acts on.
+local_root_is_container() {
+  local name="$1" is_additional="$2"
+  is_container_symlink "$name" "$HOME_DIR" || return 1
+  [ "$is_additional" = true ] || return 0
+  symlink_into_mount "$name" "$HOME_DIR" ${LOCAL_VC_MOUNTS+"${LOCAL_VC_MOUNTS[@]}"}
+}
+
 # Decide which unison state directory this repo syncs with (per-side
 # placement).
 #
@@ -128,28 +149,43 @@ ensure_unison_profile() {
 # prior archive for this pair anywhere, so a container whose state directory
 # exists is relocated by construction rather than sent to ~/.unison.
 #
-# Sets REPO_UNISON_DIR, REPO_RELOCATED, REPO_IS_CONTAINER, REPO_SERVERCMD
-# (always empty here; the remote half is decided by resolve_remote_state) and
-# resets REPO_LAGGING. Always returns 0.
+# Sets REPO_UNISON_DIR, REPO_RELOCATED, REPO_IS_CONTAINER, REPO_IN_VAULT,
+# REPO_SERVERCMD (always empty here; the remote half is decided by
+# resolve_remote_state) and resets REPO_LAGGING. Returns 1 to skip the repo
+# (a plain side whose vault is not mounted, or mid-migration; the outcome is
+# recorded), else 0.
 resolve_repo_state() {
   local dir_name="$1" is_additional="$2"
   REPO_UNISON_DIR=""
   REPO_RELOCATED=false
   REPO_IS_CONTAINER=false
+  REPO_IN_VAULT=false
   REPO_SERVERCMD=""
   REPO_LAGGING=()
 
-  # `-d` plain directories have no container to host state, and the
-  # derivation FAILS OPEN for them: `..` is resolved after the symlink, so for
-  # a plain directory under $HOME it lands back on the plaintext ~/.unison
-  # while reporting itself as relocated (measured on `-d home`). Gate on the
-  # symlink, which is what makes the derivation land inside a container. The
-  # policy is therefore per root rather than global, and that is stated in the
-  # README rather than left to be discovered. `-d` is permanently exempt from
-  # migration, so it is never reported as lagging.
-  if [ "$is_additional" = true ] || ! is_container_symlink "$dir_name" "$HOME_DIR"; then
-    REPO_UNISON_DIR=$(find_unison_dir --create)
-    return 0
+  # Plain directories have no container to host state, and the derivation
+  # FAILS OPEN for them: `..` is resolved after the symlink, so for a plain
+  # directory under $HOME it lands back on the plaintext ~/.unison while
+  # reporting itself as relocated (measured on `-d home`). Gate on the root's
+  # KIND, which is what makes the derivation land inside a container
+  # (local_root_is_container). The policy is therefore per root rather than
+  # global, and that is stated in the README rather than left to be
+  # discovered. A plain root has no migration, so it is never reported as
+  # lagging.
+  #
+  # The gate is the root's kind, not how the name was
+  # given. A `-d` name that is a locally mounted container is placed as a
+  # container, because unison records its realpath'd root as
+  # container-shaped and `vera migrate-state`, which sees only that header,
+  # moves its archive into the container. Exempting it here left the next
+  # `vera sync -d` with no archive for the pair ("inconsistent state").
+  #
+  # A plain root's state goes to this node's state vault when there
+  # is one (resolve_plain_state); only a node with no vault keeps the
+  # plaintext default directory.
+  if ! local_root_is_container "$dir_name" "$is_additional"; then
+    resolve_plain_state "$dir_name"
+    return
   fi
   REPO_IS_CONTAINER=true
 
@@ -166,6 +202,74 @@ resolve_repo_state() {
   # ENOENT rather than a freshly created plaintext directory.
   REPO_RELOCATED=true
   REPO_UNISON_DIR=$(container_state_dir "$dir_name" "$HOME_DIR")
+  return 0
+}
+
+# Placement of a PLAIN side on this node.
+#
+# A plain root has no container to hold its state, so it goes to this node's
+# state vault -- one shared unison dir, the vault's own internal-sibling state
+# directory (D4). Decided per ROOT, not with the containers' "any ar* in the
+# state dir" test: the vault dir is shared by every plain pair, so an ar*
+# there says nothing about this one.
+#
+#   vault mounted   -> the vault, unless the default unison dir still holds an
+#                      ar* naming this pair's root(s) (not migrated yet: stay
+#                      there, report "local" as lagging). With neither, this
+#                      is a first sync, in the vault by construction.
+#   vault dangling  -> SKIP. The vault exists but is not mounted; falling back
+#                      would sync against an empty archive set, which
+#                      resurrects deletions.
+#   no vault        -> the plaintext default dir, with a warning naming
+#                      `vera create --vault` (once per run). Additive v2.4.0
+#                      behavior; v3.0.0 makes it a refusal.
+#   vault staging   -> SKIP, as for a container mid-migration.
+#
+# SSD mode (R4): one local unison keeps BOTH archives of the pair in this one
+# directory, so both roots are checked and the two halves always land
+# together. In remote mode only this node's root is ours to place.
+#
+# Sets REPO_UNISON_DIR and REPO_IN_VAULT; may append "local" to REPO_LAGGING.
+# Returns 1 to skip the repo (outcome recorded).
+NO_LOCAL_VAULT_WARNED=false
+resolve_plain_state() {
+  local dir_name="$1" vstat r roots=() where
+  vstat=$(local_vault_status "$HOME_DIR" ${LOCAL_VC_MOUNTS+"${LOCAL_VC_MOUNTS[@]}"})
+  r=$(cd -P "$HOME_DIR/$dir_name" 2>/dev/null && pwd -P) && roots+=("$r")
+  if [ "$REMOTE_MODE" = false ]; then
+    r=$(cd -P "$BASE_DIR/$dir_name" 2>/dev/null && pwd -P) && roots+=("$r")
+  fi
+  where=$(plain_side_placement "$vstat" "$HOME_DIR" ${roots+"${roots[@]}"})
+  case "$where" in
+    vault)
+      REPO_UNISON_DIR=$(vault_state_dir "$HOME_DIR")
+      REPO_IN_VAULT=true ;;
+    legacy)
+      REPO_UNISON_DIR=$(find_unison_dir --create)
+      REPO_LAGGING+=("local") ;;
+    no-vault)
+      REPO_UNISON_DIR=$(find_unison_dir --create)
+      if [ "$NO_LOCAL_VAULT_WARNED" = false ]; then
+        warn_msg "This node has no state vault, so the unison state of plain (-d) directories stays in plaintext '$REPO_UNISON_DIR'."
+        warn_msg "Create one with 'vera create --vault', mount it with 'vera mount', then run 'vera migrate-state'."
+        NO_LOCAL_VAULT_WARNED=true
+      fi ;;
+    no-state-dir)
+      REPO_UNISON_DIR=$(find_unison_dir --create)
+      warn_msg "The state vault is mounted but has no state directory '$(vault_state_dir "$HOME_DIR")'; run 'vera mount' to create it. '$dir_name' uses plaintext '$REPO_UNISON_DIR' on this run." ;;
+    vault-unmounted)
+      warn_msg "Skipping '$dir_name': this node's state vault ('$HOME_DIR/$VAULT_NAME') is not mounted."
+      warn_msg "Its unison state may live in the vault, and syncing without it would start from an empty archive set. Mount it ('vera mount') and sync again."
+      record_outcome "$dir_name" "skipped: state vault not mounted"
+      ANY_FAILED=true
+      return 1 ;;
+    migrating)
+      warn_msg "Skipping '$dir_name': an interrupted 'vera migrate-state' left '$(migrate_staging_dir "$VAULT_NAME" "$HOME_DIR")'."
+      warn_msg "Re-run 'vera migrate-state' to finish the move, then sync again."
+      record_outcome "$dir_name" "skipped: migration in progress"
+      ANY_FAILED=true
+      return 1 ;;
+  esac
   return 0
 }
 
@@ -236,6 +340,124 @@ resolve_remote_state() {
   return 0
 }
 
+# Remote half of per-side placement for a `-d` name
+# Used whatever this
+# side's root is: since v2.4.0 a `-d` name that is a mounted container HERE
+# places its own side as a container, but the peer's root is still
+# unverified, so it is probed here rather than assumed.
+#
+# Placement is per side, decided by the PEER's root kind, in one round trip
+# (remote_d_peer_probe):
+#
+#   container peer -- the name is in the peer's veracrypt mounted list
+#     (REMOTE_MOUNTED) AND its $HOME/<name> is a resolving symlink: the
+#     decision is resolve_remote_state's, unchanged (relocated -> dictate the
+#     container's state dir; not migrated -> legacy plus warning; staging or
+#     probe failure -> skip). Before v2.4.0 nothing was dictated here, and a
+#     peer that had moved its archive into the container failed
+#     "inconsistent state" (rc=3).
+#
+#   dangling symlink for a name the peer reports as mounted -- the peer's
+#     layout is broken; nothing is dictated, with a warning.
+#
+#   plain peer -- anything else: a plain directory, nothing there, or a name
+#     the peer has not mounted (R2). The peer's side is placed by the same
+#     rule as a plain side here (D5): its vault when mounted (dictated as
+#     `env UNISON="$HOME"/'vera-state/../.unison'`), its legacy dir when an
+#     archive there still names its root (reported as lagging), SKIP when its
+#     vault exists but is not mounted or is mid-migration, and its plaintext
+#     default dir with a warning naming the host when it has no vault.
+#     "Dictate nothing" is no longer safe for a plain peer: its own
+#     `vera migrate-state` (D7) moves its archive into its vault, and a sync
+#     that dictates nothing then fails rc=3 -- the mixed-pair failure again.
+#
+# A failed probe means the peer's archive location is unknown: skip.
+# -X: the caller does not reach here, so nothing is dictated for a `-d` name
+# (misusing -X on a container peer is left to v3.0.0).
+#
+# Sets REPO_SERVERCMD / REPO_REMOTE_DICTATED / REPO_REMOTE_STATE_NAME (the
+# name whose state dir was dictated, for the post-sync archive hash) and
+# REPO_REMOTE_ROOT_PLAIN (the peer's root is a plain directory, for the container-to-plain
+# warning), and may append the host to REPO_LAGGING. Returns 1 to skip the
+# repo.
+NO_PEER_VAULT_WARNED=false
+resolve_remote_state_d_peer() {
+  local dir_name="$1" host="$2" probe kind vkind vex vmp vlm _rname
+  local mounted=false vault_mounted=false
+  REPO_REMOTE_DICTATED=false
+  REPO_REMOTE_ROOT_PLAIN=false
+  for _rname in ${REMOTE_MOUNTED+"${REMOTE_MOUNTED[@]}"}; do
+    [ "$_rname" = "$dir_name" ] && mounted=true
+    is_vault_name "$_rname" && vault_mounted=true
+  done
+
+  if ! probe=$(remote_d_peer_probe "$host" "$dir_name"); then
+    warn_msg "Skipping '-d $dir_name': could not probe where $host keeps its unison archives for it."
+    warn_msg "Syncing without knowing would risk pointing $host at an empty archive set. Check ssh to $host and re-run."
+    record_outcome "$dir_name" "skipped: remote state probe failed"
+    ANY_FAILED=true
+    return 1
+  fi
+  read -r kind vkind vex vmp vlm <<< "$probe"
+
+  if [ "$mounted" = true ]; then
+    case "$kind" in
+      link)
+        resolve_remote_state "$dir_name" "$host"
+        return ;;
+      dangling)
+        warn_msg "'-d $dir_name': $host has a container '$dir_name' mounted, but its \$HOME/$dir_name is not the mount symlink ($kind); not directing $host to an in-container state directory."
+        return 0 ;;
+    esac
+  fi
+
+  # A plain peer side (R2). A name the peer has not mounted reaches here only
+  # when its $HOME/<name> is not a symlink (that case was refused above),
+  # so it is a plain directory or nothing yet: plain either way.
+  REPO_REMOTE_ROOT_PLAIN=true
+  case "$(peer_plain_placement "$vkind" "$vex" "$vmp" "$vlm" "$vault_mounted")" in
+    vault)
+      REPO_SERVERCMD=$(remote_servercmd_for_container "$VAULT_NAME")
+      REPO_REMOTE_DICTATED=true
+      REPO_REMOTE_STATE_NAME="$VAULT_NAME" ;;
+    legacy)
+      REPO_LAGGING+=("$host") ;;
+    no-state-dir)
+      warn_msg "$host has its state vault mounted but no state directory in it; run 'vera mount' there. Its side of '-d $dir_name' stays in its plaintext unison directory on this run." ;;
+    migrating)
+      warn_msg "Skipping '-d $dir_name': an interrupted 'vera migrate-state' on $host left its state vault's staging directory behind."
+      warn_msg "Re-run 'vera migrate-state' on $host to finish the move, then sync again."
+      record_outcome "$dir_name" "skipped: remote migration in progress"
+      ANY_FAILED=true
+      return 1 ;;
+    vault-unmounted)
+      warn_msg "Skipping '-d $dir_name': $host has a state vault that is not mounted."
+      warn_msg "Its side of the pair may keep its unison state there; syncing without it would point $host at an empty archive set. Run 'vera mount' on $host and sync again."
+      record_outcome "$dir_name" "skipped: remote state vault not mounted"
+      ANY_FAILED=true
+      return 1 ;;
+    no-vault)
+      if [ "$NO_PEER_VAULT_WARNED" = false ]; then
+        warn_msg "$host has no state vault, so its side of plain (-d) pairs keeps unison state in plaintext there."
+        warn_msg "On $host: 'vera create --vault', 'vera mount', then 'vera migrate-state'."
+        NO_PEER_VAULT_WARNED=true
+      fi ;;
+  esac
+  return 0
+}
+
+# A `-d` name that is a container here and a plain directory on the
+# remote (an SSH peer, or the SSD) writes the container's decrypted content to
+# an unencrypted directory. `-d` is the only gate, and it is the same flag a
+# plain-to-plain or plain-to-container sync uses, so typing it confirms
+# nothing; say so. A warning, not a refusal: v2.4.0 refuses nothing that
+# syncs today (v3.0.0 moves this pairing behind a per-directory flag).
+warn_container_to_plain() {
+  local dir_name="$1" where="$2"
+  warn_msg "'-d $dir_name': '\$HOME/$dir_name' is a VeraCrypt container here, but $where is a plain, unencrypted directory."
+  warn_msg "This sync writes the container's decrypted content there."
+}
+
 # Warn about a container that is not migrated on one or both sides, at the
 # top of its sync, and offer to skip it. Default is
 # to proceed: migration is not required before Stage D. No prompt when stdin
@@ -248,7 +470,7 @@ offer_migration_skip() {
   [ ${#REPO_LAGGING[@]} -gt 0 ] || return 0
   sides=$(lagging_sides)
   warn_msg "'$dir_name' is not migrated on: $sides. Syncing against the plaintext unison directory there."
-  warn_msg "Run 'vera migrate-state' on each listed node to move its archives into the container."
+  warn_msg "Run 'vera migrate-state' on each listed node to move its archives into the container (or, for a plain directory, the state vault)."
   if [ "$INTERACTIVE_MODE" = true ] || [ -n "$FORCE_SIDE" ] || [ ! -t 0 ]; then
     return 0
   fi
@@ -313,7 +535,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v2.3.2"
+VERSION="v2.4.0"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.
@@ -463,6 +685,14 @@ while getopts "hr:ad:DESqiAF:X" opt; do
 done
 shift $((OPTIND - 1))
 
+# The state vault is never a repo.
+for _d in ${ADDITIONAL_DIRS+"${ADDITIONAL_DIRS[@]}"}; do
+  if is_vault_name "$_d"; then
+    error_msg "-d $_d: '$VAULT_NAME' is the state vault, which holds unison state and is never synced itself."
+    exit 1
+  fi
+done
+
 if [ "$INTERACTIVE_MODE" = true ] && [ "$QUIET_MODE" = true ]; then
   error_msg "Cannot use -i (interactive) with -q (quiet)."
   exit 1
@@ -543,7 +773,9 @@ else
     usage >&2
     exit 1
   fi
-  BASE_DIR="/Volumes/$SSD_NAME"
+  # VERA_SYNC_VOLUMES_DIR overrides /Volumes (test-only, as in
+  # detect_ssd_ordinal_drift), so SSD mode can run against a scratch tree.
+  BASE_DIR="${VERA_SYNC_VOLUMES_DIR:-/Volumes}/$SSD_NAME"
   if [ ! -d "$BASE_DIR" ]; then
     error_msg "SSD '$SSD_NAME' not mounted at '$BASE_DIR'."
     exit 1
@@ -561,6 +793,7 @@ fi
 #  Discover VeraCrypt Containers
 
 VC_CONTAINERS=()
+LOCAL_VC_MOUNTS=()
 
 while IFS= read -r line; do
   # Split into fields
@@ -569,6 +802,13 @@ while IFS= read -r line; do
 
   container_path="$2"
   mount_point="$4"
+  # Every local mount point, unfiltered: local_root_is_container uses it to
+  # tell a `-d` name that is a mounted container from a plain directory.
+  LOCAL_VC_MOUNTS+=("$mount_point")
+
+  # The state vault is mounted like a container but is never a
+  # repo; its own placement is decided where a plain side needs it.
+  is_vault_name "$(basename "$mount_point")" && continue
 
   if [ "$REMOTE_MODE" = false ]; then
     # local => only keep if mount_point starts with $BASE_DIR
@@ -664,7 +904,17 @@ fi
 # Build Final List of Directories to Sync
 DIRS_TO_SYNC=()
 DIRS_TO_SYNC+=("${VC_CONTAINERS[@]}")
-DIRS_TO_SYNC+=("${ADDITIONAL_DIRS[@]}")
+# A name both discovered and given with -d (or given with -d twice) is synced
+# once. Each pass used the same state location since v2.4.0, so the second
+# was only wasted work. The name keeps its -d treatment (is_additional below
+# tests membership in ADDITIONAL_DIRS), exactly as each pass had before.
+for _d in "${ADDITIONAL_DIRS[@]}"; do
+  if [[ " ${DIRS_TO_SYNC[*]} " == *" $_d "* ]]; then
+    info_msg "'-d $_d': already in this run's list; syncing it once."
+    continue
+  fi
+  DIRS_TO_SYNC+=("$_d")
+done
 
 if [ ${#DIRS_TO_SYNC[@]} -eq 0 ]; then
   info_msg "No directories found or specified."
@@ -766,7 +1016,9 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
   # hold one ar* of a pair without the other -- which unison reads as a
   # first sync, re-fingerprinting and resurrecting deletions. Skip rather
   # than guess; the remedy is to re-run the verb, which resumes the move.
-  if [ "$is_additional" != true ] && is_container_symlink "$dir_name" "$HOME_DIR" \
+  # Since v2.4.0 this covers a `-d` name that is a mounted container too: its
+  # state is placed in the container like any other's.
+  if local_root_is_container "$dir_name" "$is_additional" \
      && migration_in_progress "$dir_name" "$HOME_DIR"; then
     warn_msg "Skipping '$dir_name': an interrupted 'vera migrate-state' left '$(migrate_staging_dir "$dir_name" "$HOME_DIR")'."
     warn_msg "Re-run 'vera migrate-state -c $dir_name' to finish the move, then sync again."
@@ -779,11 +1031,17 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
   # Resolve this side's unison state directory and seed the
   # per-container profile. Must precede the unison invocation and every
   # preflight that reads the profile.
-  resolve_repo_state "$dir_name" "$is_additional"
+  if ! resolve_repo_state "$dir_name" "$is_additional"; then
+    echo
+    continue
+  fi
   ensure_unison_profile "$REPO_UNISON_DIR"
   if [ "$REPO_RELOCATED" = true ]; then
     info_msg "Unison state for '$dir_name' is relocated into the container: '$REPO_UNISON_DIR'."
     warn_state_paths_outside_container "$REPO_UNISON_DIR" "$HOME_DIR/$dir_name/.."
+  elif [ "$REPO_IN_VAULT" = true ]; then
+    info_msg "Unison state for '$dir_name' is in the state vault: '$REPO_UNISON_DIR'."
+    warn_state_paths_outside_container "$REPO_UNISON_DIR" "$HOME_DIR/$VAULT_NAME/.."
   fi
 
   if [ "$REMOTE_MODE" = true ]; then
@@ -827,8 +1085,27 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
     # Per-side placement, remote half. Deliberately after the
     # mounted-container checks above: a container that is not mounted on the
     # peer must report that, not where the peer keeps its archives.
+    #
+    # The peer's half follows the PEER's root kind, never this side's
+    # root kind. For a `-d` name the peer's root is unverified -- the checks
+    # above that establish a container peer are skipped for `-d` -- so it is
+    # probed whatever this side's root is: a `-d` name that is a
+    # container here may be a plain directory there, and dictating
+    # `$HOME/<name>/../.unison` to a plain peer would move it off its own
+    # archive. Under -X nothing is dictated for a `-d` name, as before.
     REPO_REMOTE_DICTATED=false
-    if [ "$REPO_IS_CONTAINER" = true ]; then
+    REPO_REMOTE_STATE_NAME="$dir_name"
+    if [ "$is_additional" = true ]; then
+      if [ "$SKIP_REMOTE_MOUNT_CHECK" = false ] \
+         && ! resolve_remote_state_d_peer "$dir_name" "$REMOTE_HOST"; then
+        echo
+        continue
+      fi
+      if [ "$SKIP_REMOTE_MOUNT_CHECK" = false ] \
+         && [ "$REPO_IS_CONTAINER" = true ] && [ "$REPO_REMOTE_ROOT_PLAIN" = true ]; then
+        warn_container_to_plain "$dir_name" "$REMOTE_HOST:\$HOME/$dir_name"
+      fi
+    elif [ "$REPO_IS_CONTAINER" = true ]; then
       if ! resolve_remote_state "$dir_name" "$REMOTE_HOST"; then
         echo
         continue
@@ -920,7 +1197,7 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       r_hash=""
       if [ "$SKIP_REMOTE_MOUNT_CHECK" = false ]; then
         if [ "$REPO_REMOTE_DICTATED" = true ]; then
-          r_hash=$(capture_remote_archive_hash "$REMOTE_HOST" "$(remote_state_dir_expr "$dir_name")")
+          r_hash=$(capture_remote_archive_hash "$REMOTE_HOST" "$(remote_state_dir_expr "$REPO_REMOTE_STATE_NAME")")
         else
           r_hash=$(capture_remote_archive_hash "$REMOTE_HOST")
         fi
@@ -937,6 +1214,12 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
 
     # If it's an additional dir, create on SSD if needed
     if [[ " ${ADDITIONAL_DIRS[*]} " == *" $dir_name "* ]]; then
+      # The SSD side is plain when it is not a symlink at all (a
+      # directory, or nothing yet and created below). A symlink there is the
+      # SSD's own container layout, or a broken one; neither is plain.
+      if [ "$REPO_IS_CONTAINER" = true ] && [ ! -L "$dest_dir" ]; then
+        warn_container_to_plain "$dir_name" "'$dest_dir' on the SSD"
+      fi
       if [ ! -d "$dest_dir" ] && [ ! -L "$dest_dir" ]; then
         info_msg "Creating destination directory '$dest_dir'..."
         run_cmd_with_optional_sudo false mkdir -p "$dest_dir"

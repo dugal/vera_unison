@@ -23,15 +23,23 @@
 #   - Refuses to move what it cannot positively identify: an unreadable
 #     header, or one that names the container but not its current root, is
 #     reported and left in place.
-#   - Leaves a mixed pair in place (temporary, until vera sync can relocate the far side of such a pairing): an
-#     archive whose other root is not container-shaped (<...>/<name>/<name>)
-#     belongs to a pair synced from a `-d` plain directory, whose initiator
-#     never points this node at the state directory.
+#   - Moves a mixed pair too: an archive whose other root is not
+#     container-shaped (<...>/<name>/<name>) belongs to a pair synced from a
+#     `-d` plain directory on that host. Since v2.4.0 such an initiator
+#     probes and dictates this node's placement, so the move is correct; the
+#     host is named, because an older vera there does not dictate and its
+#     next sync fails "inconsistent state". The same-host
+#     mixed pair (a local `vera sync -d <name> <SSD>`) moves as well, since
+#     that sync places a mounted container's state in it.
 #   - Staged, verified move: copy into <state>/.migrate-staging, compare,
 #     rename into place (fp* before ar*, signals held off), and only then
 #     unlink the sources (fp* before ar*). While the staging directory
 #     exists `vera sync` skips the container, so no sync ever sees half a
 #     pair; a re-run resumes from whatever an interruption left.
+#   - Plain sides: after the containers, on a run without -c,
+#     every remaining ar* whose own root and same-host roots exist outside
+#     any container moves into the state vault through the same staged move.
+#     No vault mounted: reported and left in place.
 #   - Scaffolding, not a standing capability: unison rejects an archive
 #     renamed to another pair's hashcode (Q1), so this only moves state, it
 #     never re-homes it.
@@ -39,15 +47,21 @@
 
 usage() {
   cat <<EOF
-Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [-c <name>]... [--dry-run] [--yes] [-D|-E] [-h]
+Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [-c <name>]... [--vault-only] [--dry-run] [--yes] [-D|-E] [-h]
   Move each mounted container's unison archives from the plaintext unison
   directory into the container's state directory (<mount>/<name>/.unison).
   Walks the containers under \$HOME; run it once on every node that syncs.
+  Then, on a run without -c, moves the archives of plain (-d) directories
+  into this node's state vault ('vera create --vault'), when it is mounted.
 
   -v <dir>   Volume directory under \$HOME (default: volume)
   -m <dir>   Mount directory under \$HOME (default: mount)
   -c <name>  Only this container (repeatable). A name with no container
              under \$HOME is an error, reported before anything moves.
+             Skips the state-vault pass.
+  --vault-only
+             Only the state-vault pass: move plain-side archives into the
+             vault, no containers ('vera clean' runs this). Not with -c.
   --dry-run  Print the plan and exit; change nothing.
   --yes      Do not prompt per container (unattended).
   -D         Debug level 1 (print+run)
@@ -83,7 +97,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.3.2"
+VERSION="v2.4.0"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -93,6 +107,7 @@ QUIET_MODE=false
 DRY_RUN=false
 ASSUME_YES=false
 ONLY_NAMES=()
+VAULT_ONLY=false
 
 [[ "${1:-}" == "--version" ]] && { echo "$VERSION"; exit 0; }
 [[ "${1:-}" == "--help" ]] && { usage; exit 0; }
@@ -103,6 +118,7 @@ for _a in "$@"; do
   case "$_a" in
     --dry-run) DRY_RUN=true ;;
     --yes)     ASSUME_YES=true ;;
+    --vault-only) VAULT_ONLY=true ;;
     --help)    usage; exit 0 ;;
     --*)       error_msg "Unknown option '$_a'."; usage >&2; exit 1 ;;
     *)         _args+=("$_a") ;;
@@ -150,15 +166,26 @@ for container_file in "$VOLUME_PATH"/*; do
   [ -f "$container_file" ] || continue
   n="$(basename "$container_file")"
   n="${n%.*}"
+  # The state vault is not a container with archives of its own; its
+  # plain-side pass comes after the containers.
+  is_vault_name "$n" && continue
   in_list "$n" ${ALL_NAMES+"${ALL_NAMES[@]}"} || ALL_NAMES+=("$n")
 done
+
+if [ "$VAULT_ONLY" = true ] && [ ${#ONLY_NAMES[@]} -gt 0 ]; then
+  error_msg "--vault-only and -c cannot be combined: -c skips the state-vault pass."
+  exit 1
+fi
 
 # -c names are validated before anything is read or moved.
 SELECTED=()
 if [ ${#ONLY_NAMES[@]} -gt 0 ]; then
   bad=false
   for n in "${ONLY_NAMES[@]}"; do
-    if ! in_list "$n" ${ALL_NAMES+"${ALL_NAMES[@]}"}; then
+    if is_vault_name "$n"; then
+      error_msg "-c $n: '$VAULT_NAME' is the state vault, not a container to migrate. Plain-side archives move into it on a run without -c."
+      bad=true
+    elif ! in_list "$n" ${ALL_NAMES+"${ALL_NAMES[@]}"}; then
       error_msg "No container named '$n' under '$VOLUME_PATH'."
       bad=true
     fi
@@ -167,11 +194,15 @@ if [ ${#ONLY_NAMES[@]} -gt 0 ]; then
   for n in "${ONLY_NAMES[@]}"; do
     in_list "$n" ${SELECTED+"${SELECTED[@]}"} || SELECTED+=("$n")
   done
-else
+elif [ "$VAULT_ONLY" != true ]; then
   SELECTED=(${ALL_NAMES+"${ALL_NAMES[@]}"})
 fi
 
-if [ ${#SELECTED[@]} -eq 0 ]; then
+# The vault pass runs on a run without -c.
+VAULT_PASS=false
+[ ${#ONLY_NAMES[@]} -eq 0 ] && VAULT_PASS=true
+
+if [ ${#SELECTED[@]} -eq 0 ] && [ "$VAULT_PASS" = false ]; then
   info_msg "No containers found under '$VOLUME_PATH'. Nothing to do."
   exit 0
 fi
@@ -193,6 +224,14 @@ is_mounted_at() {
   done <<< "$VC_LIST"
   return 1
 }
+
+# Every local veracrypt mount point (last field of a listing line).
+VC_MPS=()
+while IFS= read -r _line; do
+  # shellcheck disable=SC2086
+  set -- $_line
+  [ $# -ge 4 ] && VC_MPS+=("${!#}")
+done <<< "$VC_LIST"
 
 #############################################################################
 # Read every ar* header in the source directory once.
@@ -233,19 +272,25 @@ path_names_container() {
 #   P_STAGE_RM staged leftovers to discard (partial or stale copies)
 #   P_SUSPECT  "ar<hash>: <reason>" lines, left in place
 #   P_PEERS    peer hosts that hold the other side of a pair
+#   P_PLAIN_PEERS  peer hosts whose side of a moved pair is a plain
+#              directory (`-d`), which must run v2.4.0+ before their next sync
 #############################################################################
 plan_container() {
   local name="$1"
   P_STATUS=""; P_ROOT=""; P_STATE=""
   P_FP=(); P_AR=(); P_INPLACE=(); P_STAGE_RM=(); P_SUSPECT=(); P_PEERS=()
+  P_PLAIN_PEERS=()
 
   local mp="$MOUNT_PATH/$name"
   if ! is_mounted_at "$mp"; then
     P_STATUS="skipped: not mounted"
     return
   fi
-  if ! is_container_symlink "$name" "$BASE_DIR" || [ ! -d "$BASE_DIR/$name" ]; then
-    P_STATUS="fail: $BASE_DIR/$name is not the mount symlink"
+  # The symlink must resolve into this mount. Any other target would
+  # make P_STATE below a plaintext directory beside that target, and vera sync
+  # would not look there for a `-d` name.
+  if ! symlink_into_mount "$name" "$BASE_DIR" "$mp"; then
+    P_STATUS="fail: $BASE_DIR/$name is not the mount symlink (must resolve to $mp/$name)"
     return
   fi
   P_ROOT=$(cd -P "$BASE_DIR/$name" && pwd -P)
@@ -260,34 +305,46 @@ plan_container() {
     local rh="${AR_RH[i]}" rp="${AR_RP[i]}"
     if header_fields_name_root "$rh" "$rp" "${AR_H1[i]}" "${AR_P1[i]}" \
          "${AR_H2[i]}" "${AR_P2[i]}" "$P_ROOT"; then
-      # Mixed-pair guard (a stopgap until vera sync handles such pairings). The pair's other
-      # root must be container-shaped -- <mount>/<name>/<name>, the layout
-      # `vera mount` leaves on every node and on an SSD. Otherwise the pair
-      # is synced from a host whose side is a `-d` plain directory, and
-      # `vera sync` there never points this node at the state directory, so
-      # moving the archive breaks the pair (unison: "inconsistent state").
-      # A planned change makes `vera sync` dictate the peer's placement for `-d`
-      # initiators; it removes this guard.
+      # A mixed pair -- the other root is not container-shaped
+      # (<mount>/<name>/<name>) -- on ANOTHER host is synced from that host's
+      # `-d` plain directory. It moves like any other: v2.4.0 removed the
+      # v2.3.2 guard, because `vera sync` there probes and dictates this
+      # node's placement since v2.4.0. An older vera there does not, so the
+      # host is named separately rather than as a peer to migrate.
+      #
+      # The same-host case -- both roots on this host, the other one not
+      # container-shaped -- comes from a local (SSD-mode)
+      # `vera sync -d <name> <SSD>` run here. It moves too: since
+      # v2.4.0 that sync places a `-d` name that is a mounted container as a
+      # container, so it looks for both of the pair's archives in the
+      # container's state directory, exactly as for a container SSD pair.
+      # Leaving them behind would send that sync to an empty archive set as
+      # soon as any other pair of the container had moved. Nothing to name:
+      # the initiator is this node.
       local oh op
       if [ "${AR_H1[i]}" = "$rh" ] && [ "${AR_P1[i]}" = "$P_ROOT" ]; then
         oh="${AR_H2[i]}"; op="${AR_P2[i]}"
       else
         oh="${AR_H1[i]}"; op="${AR_P1[i]}"
       fi
-      if [[ "$op" != */"$name"/"$name" ]]; then
-        P_SUSPECT+=("${AR_FILE[i]}: other root //$oh/$op is not a container mount; moving it would break syncs started from $oh with -d")
-        continue
+      local plain_peer=false
+      if [[ "$op" != */"$name"/"$name" ]] && [ "$oh" != "$rh" ]; then
+        plain_peer=true
       fi
       hash="${AR_FILE[i]#ar}"
       if [ -e "$SRC_REAL/lk$hash" ]; then
         P_STATUS="fail: unison lock '$SRC_REAL/lk$hash' present (is unison running?)"
         return
       fi
+      if [ "$plain_peer" = true ]; then
+        in_list "$oh" ${P_PLAIN_PEERS+"${P_PLAIN_PEERS[@]}"} || P_PLAIN_PEERS+=("$oh")
+      fi
       P_AR+=("ar$hash")
       [ -f "$SRC_REAL/fp$hash" ] && P_FP+=("fp$hash")
       local h
       for h in "${AR_H1[i]}" "${AR_H2[i]}"; do
-        if [ "$h" != "$rh" ] && ! in_list "$h" ${P_PEERS+"${P_PEERS[@]}"}; then
+        if [ "$h" != "$rh" ] && ! { [ "$plain_peer" = true ] && [ "$h" = "$oh" ]; } \
+           && ! in_list "$h" ${P_PEERS+"${P_PEERS[@]}"}; then
           P_PEERS+=("$h")
         fi
       done
@@ -339,6 +396,120 @@ plan_container() {
   fi
 }
 
+#############################################################################
+# The vault plan. Fills the same P_* variables as
+# plan_container, for the archives of PLAIN sides on this node, so
+# print_plan and migrate_container move them through the same staged,
+# resumable path into the vault's state directory.
+#
+# An ar* is a plain side's by plain_side_archive (lib/common.sh), the rule
+# `vera clean` shares: its own root and every same-host root of its pair (R4:
+# an SSD pair keeps both archives here) exist and lie outside any mounted
+# container. Anything with a same-host root inside a container is the
+# container pass's. A root that no longer exists is left for `vera clean`
+# (dead residue), except a container-shaped one, which is an unmounted
+# container's business and not reported here. An SSD pair whose SSD is not
+# attached fails "exists", so both of its archives stay together.
+#
+# Other-host roots name peers that must run v2.4.0 or later before their next
+# sync into this node (D8): an older initiator dictates nothing, and the
+# moved archive would not be found.
+#############################################################################
+plan_vault() {
+  P_STATUS=""; P_ROOT=""; P_STATE=""
+  P_FP=(); P_AR=(); P_INPLACE=(); P_STAGE_RM=(); P_SUSPECT=(); P_PEERS=()
+  P_PLAIN_PEERS=()
+
+  local vstat
+  vstat=$(local_vault_status "$BASE_DIR" ${VC_MPS+"${VC_MPS[@]}"})
+  P_STATE="$(vault_state_dir "$BASE_DIR")"
+  [ -d "$P_STATE" ] && P_STATE=$(cd -P "$P_STATE" && pwd -P)
+
+  local i rh oh hash r rc n f
+  local -a cand=()
+  for i in ${AR_FILE+"${!AR_FILE[@]}"}; do
+    r=$(plain_side_archive "${AR_RH[i]}" "${AR_RP[i]}" "${AR_H1[i]}" "${AR_P1[i]}" \
+          "${AR_H2[i]}" "${AR_P2[i]}" ${VC_MPS+"${VC_MPS[@]}"})
+    rc=$?
+    if [ "$rc" -eq 2 ]; then
+      local shaped=false
+      for n in ${ALL_NAMES+"${ALL_NAMES[@]}"}; do
+        [[ "$r" == */"$n"/"$n" ]] && shaped=true
+      done
+      [ "$shaped" = true ] || P_SUSPECT+=("${AR_FILE[i]}: root '$r' no longer exists (dead residue: 'vera clean')")
+    fi
+    [ "$rc" -eq 0 ] || continue
+    cand+=("$i")
+  done
+
+  if [ ${#cand[@]} -eq 0 ]; then
+    [ "$vstat" = mounted ] || P_STATUS="skipped: no plain-side archives (state vault $vstat)"
+    return
+  fi
+  case "$vstat" in
+    absent)
+      P_STATUS="skipped: ${#cand[@]} plain-side archive(s) stay in plaintext -- no state vault ('vera create --vault', then 'vera mount')"
+      return ;;
+    dangling)
+      P_STATUS="skipped: ${#cand[@]} plain-side archive(s) -- the state vault is not mounted ('vera mount')"
+      return ;;
+  esac
+  if [ -n "$SRC_REAL" ] && [ "$SRC_REAL" = "$P_STATE" ]; then
+    return   # $UNISON already points into the vault
+  fi
+
+  for i in "${cand[@]}"; do
+    rh="${AR_RH[i]}"
+    hash="${AR_FILE[i]#ar}"
+    if [ -e "$SRC_REAL/lk$hash" ]; then
+      P_STATUS="fail: unison lock '$SRC_REAL/lk$hash' present (is unison running?)"
+      return
+    fi
+    P_AR+=("ar$hash")
+    [ -f "$SRC_REAL/fp$hash" ] && P_FP+=("fp$hash")
+    for oh in "${AR_H1[i]}" "${AR_H2[i]}"; do
+      if [ "$oh" != "$rh" ] && ! in_list "$oh" ${P_PLAIN_PEERS+"${P_PLAIN_PEERS[@]}"}; then
+        P_PLAIN_PEERS+=("$oh")
+      fi
+    done
+  done
+
+  # Already-placed and staged leftovers: the same rules as a container.
+  local moving=()
+  for f in ${P_FP+"${P_FP[@]}"} ${P_AR+"${P_AR[@]}"}; do
+    if [ -e "$P_STATE/$f" ]; then
+      if cmp -s "$SRC_REAL/$f" "$P_STATE/$f"; then
+        P_INPLACE+=("$f")
+      else
+        P_STATUS="fail: '$P_STATE/$f' already exists and differs from '$SRC_REAL/$f'; left both in place"
+        return
+      fi
+    else
+      moving+=("$f")
+    fi
+  done
+  local keep_fp=() keep_ar=()
+  for f in ${P_FP+"${P_FP[@]}"}; do in_list "$f" ${moving+"${moving[@]}"} && keep_fp+=("$f"); done
+  for f in ${P_AR+"${P_AR[@]}"}; do in_list "$f" ${moving+"${moving[@]}"} && keep_ar+=("$f"); done
+  P_FP=(${keep_fp+"${keep_fp[@]}"}); P_AR=(${keep_ar+"${keep_ar[@]}"})
+
+  local staging="$P_STATE/$MIGRATE_STAGING_NAME" st b
+  if [ -d "$staging" ]; then
+    for st in "$staging"/* "$staging"/.[!.]*; do
+      [ -e "$st" ] || continue
+      b=$(basename "$st")
+      if in_list "$b" ${moving+"${moving[@]}"}; then
+        cmp -s "$st" "$SRC_REAL/$b" || P_STAGE_RM+=("$b")
+      elif [ -e "$SRC_REAL/$b" ] || { [ -e "$P_STATE/$b" ] && cmp -s "$st" "$P_STATE/$b"; }; then
+        P_STAGE_RM+=("$b")
+      else
+        P_STATUS="fail: '$st' has no source and no placed copy; left in place for inspection"
+        return
+      fi
+    done
+  fi
+}
+
 work_count() {
   echo $(( ${#P_FP[@]} + ${#P_AR[@]} + ${#P_INPLACE[@]} ))
 }
@@ -368,6 +539,13 @@ print_plan() {
   for f in ${P_SUSPECT+"${P_SUSPECT[@]}"}; do echo "    left in place  $f"; done
   for f in ${P_PEERS+"${P_PEERS[@]}"}; do
     echo "    peer    $f holds the other side: run 'vera migrate-state' on $f too"
+  done
+  for f in ${P_PLAIN_PEERS+"${P_PLAIN_PEERS[@]}"}; do
+    if is_vault_name "$name"; then
+      echo "    peer    $f syncs a plain pair with this node: $f must run vera v2.4.0 or later before its next sync"
+    else
+      echo "    -d peer $f syncs into it from a plain directory: $f must run vera v2.4.0 or later before its next sync"
+    fi
   done
 }
 
@@ -476,10 +654,18 @@ migrate_container() {
 #############################################################################
 # Plan everything, show it, then act per container.
 #############################################################################
+# The vault goes last (D7): containers claim their archives first, and the
+# vault takes what is left that belongs to a plain side.
+RUN_NAMES=(${SELECTED+"${SELECTED[@]}"})
+[ "$VAULT_PASS" = true ] && RUN_NAMES+=("$VAULT_NAME")
+plan_for() {
+  if is_vault_name "$1"; then plan_vault; else plan_container "$1"; fi
+}
+
 echo "Plaintext unison directory: $SRC_DIR"
 echo "Plan:"
-for name in "${SELECTED[@]}"; do
-  plan_container "$name"
+for name in "${RUN_NAMES[@]}"; do
+  plan_for "$name"
   print_plan "$name"
 done
 for f in ${UNKNOWN_AR+"${UNKNOWN_AR[@]}"}; do
@@ -491,11 +677,19 @@ OUT_NAMES=(); OUT_STATUS=()
 ANY_FAILED=false
 MOVED_ANY=false
 PEER_NOTES=()
+PLAIN_PEER_NOTES=()
 
-for name in "${SELECTED[@]}"; do
-  plan_container "$name"
+for name in "${RUN_NAMES[@]}"; do
+  plan_for "$name"
   for p in ${P_PEERS+"${P_PEERS[@]}"}; do
     PEER_NOTES+=("$p holds the other side of '$name': run 'vera migrate-state' on $p")
+  done
+  for p in ${P_PLAIN_PEERS+"${P_PLAIN_PEERS[@]}"}; do
+    if is_vault_name "$name"; then
+      PLAIN_PEER_NOTES+=("$p syncs a plain pair with this node, whose side is now in the state vault: it must run vera v2.4.0 or later before its next sync, or that sync fails with \"inconsistent state\"")
+    else
+      PLAIN_PEER_NOTES+=("$p syncs '$name' from a plain directory (-d): it must run vera v2.4.0 or later before its next sync, or that sync fails with \"inconsistent state\"")
+    fi
   done
   if [ -n "$P_STATUS" ]; then
     OUT_NAMES+=("$name"); OUT_STATUS+=("$P_STATUS")
@@ -536,6 +730,12 @@ if [ ${#PEER_NOTES[@]} -gt 0 ]; then
   echo
   echo "Peers still to migrate:"
   for p in "${PEER_NOTES[@]}"; do echo "  $p"; done
+fi
+
+if [ ${#PLAIN_PEER_NOTES[@]} -gt 0 ]; then
+  echo
+  echo "Peers that sync plain directories with this node:"
+  for p in "${PLAIN_PEER_NOTES[@]}"; do echo "  $p"; done
 fi
 
 if [ "$MOVED_ANY" = true ] || [ "$DRY_RUN" = true ]; then

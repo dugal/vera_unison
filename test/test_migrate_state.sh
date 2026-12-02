@@ -357,9 +357,13 @@ out=$(run_migrate --yes); rc=$?
 [ "$rc" -eq 0 ] && pass "no unison directory at all: exit 0" || fail "missing unison dir exited $rc: $out"
 
 #############################################################################
-# 9. Mixed pairs (a stopgap until vera sync handles such pairings): an archive whose other root is
-#    not container-shaped is left in place with its fp and reported; the
-#    same container's container-peer archive still moves; not a failure.
+# 9. Mixed pairs (v2.4.0 removed the v2.3.2 guard): an archive whose other
+#    root, on ANOTHER host, is not container-shaped belongs to a pair that
+#    host syncs from a `-d` plain directory. Since v2.4.0 that initiator
+#    dictates this node's placement, so the archive moves with its fp; the
+#    host is named as a `-d` peer that must run v2.4.0+, not as a peer to
+#    migrate. The same-host case (a local `vera sync -d <name> <SSD>` pair)
+#    moves too since v2.4.0, which places that sync's state in the container.
 #    The SSD pair (other root /Volumes/SSD/mount/alpha/alpha) and the remote
 #    container pair are covered by alpha_fully_moved in sections 3-7.
 #############################################################################
@@ -380,38 +384,52 @@ before=$(snapshot)
 out=$(run_migrate -c eps --dry-run); rc=$?
 after=$(snapshot)
 if [ "$rc" -eq 0 ] && [ "$before" = "$after" ] \
-   && grep -q "left in place  ar88ee: other root //laptop/$OD is not a container mount" <<< "$out" \
-   && grep -q "move    ar99ee" <<< "$out" \
-   && ! grep -q "move    ar88ee" <<< "$out" && ! grep -q "move    fp88ee" <<< "$out"; then
-  pass "mixed pair: --dry-run reports it left in place (naming the peer root), plans the container pair, changes nothing"
+   && grep -q "move    ar88ee" <<< "$out" && grep -q "move    fp88ee" <<< "$out" \
+   && grep -q "move    ar99ee" <<< "$out" && ! grep -q "left in place  ar88ee" <<< "$out" \
+   && grep -q -- "-d peer laptop syncs into it from a plain directory: laptop must run vera v2.4.0 or later" <<< "$out"; then
+  pass "mixed pair: --dry-run plans the move (no mixed-pair guard), names the -d peer and its version floor, changes nothing"
 else
   fail "mixed-pair dry-run wrong (rc=$rc): $out"
 fi
 
 out=$(run_migrate -c eps --yes); rc=$?
-if [ "$rc" -eq 0 ] && same_bytes "$H/.unison/ar88ee" && same_bytes "$H/.unison/fp88ee" \
-   && [ ! -e "$H/mount/eps/.unison/ar88ee" ] && [ ! -e "$H/mount/eps/.unison/fp88ee" ] \
+if [ "$rc" -eq 0 ] \
+   && same_bytes "$H/mount/eps/.unison/ar88ee" && same_bytes "$H/mount/eps/.unison/fp88ee" \
+   && [ ! -e "$H/.unison/ar88ee" ] && [ ! -e "$H/.unison/fp88ee" ] \
    && same_bytes "$H/mount/eps/.unison/ar99ee" && same_bytes "$H/mount/eps/.unison/fp99ee" \
    && [ ! -e "$H/.unison/ar99ee" ] && summary_line "$out" eps | grep -q "^  migrated"; then
-  pass "mixed pair: ar/fp stay in the unison dir; the container pair moves; outcome migrated, exit 0"
+  pass "mixed pair: ar/fp move into the container with the container pair; outcome migrated, exit 0"
 else
   fail "mixed-pair run wrong (rc=$rc): $out"; ls -la "$H/.unison" "$H/mount/eps/.unison"
 fi
-if ! grep -q "laptop holds the other side" <<< "$out" && grep -q "mini holds the other side of 'eps'" <<< "$out"; then
-  pass "mixed pair: its host is not reported as a peer to migrate"
+if ! grep -q "laptop holds the other side" <<< "$out" && grep -q "mini holds the other side of 'eps'" <<< "$out" \
+   && grep -q "laptop syncs 'eps' from a plain directory (-d): it must run vera v2.4.0 or later before its next sync" <<< "$out"; then
+  pass "mixed pair: the -d host is named with its version floor, not as a peer to migrate"
 else
   fail "mixed-pair peer report wrong: $out"
 fi
 
-# Only a mixed pair: nothing moves, still not a failure.
+# Same-host mixed pair: only a local `vera sync -d eps <SSD>` run here makes
+# one. Since v2.4.0 that sync places a mounted container's state in the
+# container, so both of the pair's archives move (as an SSD container pair's
+# do) and no host is named: the initiator is this node.
 setup_mixed
-rm -f "$H/.unison/ar99ee" "$H/.unison/fp99ee"
+rm -f "$H/.unison/ar88ee" "$H/.unison/fp88ee" "$H/.unison/ar99ee" "$H/.unison/fp99ee"
+make_ar "$U/ar77ee" "$HOSTN" "$E" "$HOSTN" "$E" "$HOSTN" "/Volumes/SSD/eps"
+make_ar "$U/ar78ee" "$HOSTN" "/Volumes/SSD/eps" "$HOSTN" "$E" "$HOSTN" "/Volumes/SSD/eps"
+make_fp "$U/fp77ee"
+cp -p "$U"/ar77ee "$U"/ar78ee "$U"/fp77ee "$ORIG/"
 out=$(run_migrate -c eps --yes); rc=$?
-if [ "$rc" -eq 0 ] && same_bytes "$H/.unison/ar88ee" && same_bytes "$H/.unison/fp88ee" \
-   && ! summary_line "$out" eps | grep -q "^  fail"; then
-  pass "a container with only a mixed pair moves nothing and does not fail ($(summary_line "$out" eps | sed 's/^ *//'))"
+if [ "$rc" -eq 0 ] \
+   && same_bytes "$H/mount/eps/.unison/ar77ee" && same_bytes "$H/mount/eps/.unison/ar78ee" \
+   && same_bytes "$H/mount/eps/.unison/fp77ee" \
+   && [ ! -e "$H/.unison/ar77ee" ] && [ ! -e "$H/.unison/ar78ee" ] && [ ! -e "$H/.unison/fp77ee" ] \
+   && ! grep -q "left in place  ar7[78]ee" <<< "$out" \
+   && ! grep -q -- "-d peer\|holds the other side\|from a plain directory" <<< "$out" \
+   && summary_line "$out" eps | grep -q "^  migrated"; then
+  pass "same-host mixed pair (local -d SSD sync): both archives + fp move, no host named"
 else
-  fail "mixed-only container wrong (rc=$rc): $out"
+  fail "same-host mixed pair wrong (rc=$rc): $out"
 fi
 
 if [ "$FAILED" -ne 0 ]; then

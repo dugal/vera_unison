@@ -525,6 +525,62 @@ find_unison_dir() {
   printf '%s\n' "$path"
 }
 
+# ---------------------------------------------------------------------------
+# Residue outside the unison directory in use
+# ---------------------------------------------------------------------------
+
+# The macOS fallback of find_unison_dir's cascade, for this node. Empty on
+# other platforms. Kept beside find_unison_dir so the two literals change
+# together.
+unison_library_dir() {
+  [ "$(uname)" = "Darwin" ] || return 0
+  printf '%s\n' "$HOME/Library/Application Support/Unison"
+}
+
+# Print the unison directories this node can read without dictation, one
+# per line, resolved, deduplicated: find_unison_dir as this shell sees it,
+# and the cascade without $UNISON -- what a responder's non-interactive ssh
+# shell and an un-dictated `vera sync` read. Only directories that exist.
+unison_dirs_in_use() {
+  local d r seen=""
+  for d in "$(find_unison_dir)" "$(unset UNISON; find_unison_dir)"; do
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    r=$(cd -P "$d" && pwd -P) || continue
+    case "$seen" in *"|$r|"*) continue ;; esac
+    seen="$seen|$r|"
+    printf '%s\n' "$r"
+  done
+}
+
+# Print the dormant unison directory, if any: the macOS Library fallback
+# while $HOME/.unison exists. find_unison_dir's cascade never reaches it
+# then, for this shell or for a responder over ssh, so nothing reads it
+# again. Not the mirror case ($HOME/.unison while $UNISON points elsewhere):
+# a responder's ssh shell has no $UNISON and still reads $HOME/.unison, so
+# that directory is never treated as dormant.
+dormant_unison_dir() {
+  local lib r u
+  lib=$(unison_library_dir)
+  [ -n "$lib" ] && [ -d "$lib" ] && [ -d "$HOME/.unison" ] || return 0
+  r=$(cd -P "$lib" && pwd -P) || return 0
+  while IFS= read -r u; do
+    [ "$u" = "$r" ] && return 0   # $UNISON points at it: in use
+  done < <(unison_dirs_in_use)
+  printf '%s\n' "$r"
+}
+
+# Print stray unison logs: unison.log* in $HOME and in every unison
+# directory in use. Logs inside the dormant directory are not listed; that
+# directory is reported (and removed) whole.
+stray_unison_logs() {
+  local d f
+  { printf '%s\n' "$HOME"; unison_dirs_in_use; } | while IFS= read -r d; do
+    for f in "$d"/unison.log*; do
+      [ -f "$f" ] && printf '%s\n' "$f"
+    done
+  done
+}
+
 # Echo the local archive hash of the most recently touched ar* file in
 # unison's archive-dir. Empty if none exists.
 #
@@ -621,6 +677,150 @@ container_profile_path() {
   printf '%s\n' "$(container_state_dir "$1" "${2:-$HOME}")/vera-sync.prf"
 }
 
+# ---------------------------------------------------------------------------
+# The per-node state vault
+# ---------------------------------------------------------------------------
+#
+# A small container whose only job is to hold the unison state of every side
+# that has no container of its own (pure `-d` pairs, the plain side of a
+# hybrid pair). On disk it is an ordinary container; vera treats the NAME
+# specially: mounted first, unmounted last, never a repo, never on an SSD.
+#
+# The name is fixed because the initiator dictates the peer's path by name,
+# exactly as container names must agree across a topology. No dot: `vera
+# mount` strips an extension with ${name%.*}.
+#
+# Its state directory is the ordinary container derivation for this name --
+# $HOME/vera-state/../.unison, inside the vault, above its (empty) internal
+# directory -- so every state-dir helper works on it unchanged and all plain
+# sides share one unison dir.
+VAULT_NAME="vera-state"
+
+is_vault_name() {
+  [ "$1" = "$VAULT_NAME" ]
+}
+
+vault_state_dir() {
+  container_state_dir "$VAULT_NAME" "${1:-$HOME}"
+}
+
+# This node's vault, as the D5 placement rule distinguishes it. Prints one
+# word:
+#   mounted   <home>/vera-state is the mount symlink into a mounted vault
+#             (the strict symlink_into_mount test, so "in the vault" can
+#             never mean a plaintext directory beside some other target)
+#   dangling  <home>/vera-state exists as a symlink but is not that: the vault
+#             exists and is not mounted (unmount leaves the symlink)
+#   absent    no symlink: this node has never mounted a vault
+# Args: home mountpoint... (the local veracrypt mount points).
+local_vault_status() {
+  local home="$1"
+  shift
+  if symlink_into_mount "$VAULT_NAME" "$home" "$@"; then
+    echo mounted
+  elif [ -L "$home/$VAULT_NAME" ]; then
+    echo dangling
+  else
+    echo absent
+  fi
+}
+
+# Placement of a PLAIN side on this node: one rule, shared by
+# `vera sync` (which acts on it) and `vera diag sync` (which reports it), as
+# container_state_relocated is for containers. Prints one word:
+#   vault            the vault's state dir
+#   legacy           the default unison dir: an ar* there still names one of
+#                    <root>... (not migrated yet)
+#   no-vault         the default unison dir: this node has no vault
+#   no-state-dir     the default unison dir: the vault is mounted but has no
+#                    state directory (vera sync never creates one)
+#   vault-unmounted  skip: the vault exists but is not mounted
+#   migrating        skip: an interrupted migrate-state into the vault
+# Decided per ROOT: the vault dir is shared by every plain pair, so an ar*
+# there says nothing about this one. <root>... are the pair's resolved roots
+# on this node -- one in remote mode, both for an SSD pair, so its two
+# archives always land together.
+# Args: vault_status home root...
+plain_side_placement() {
+  local vstat="$1" home="$2" r
+  shift 2
+  case "$vstat" in
+    absent)   echo no-vault; return ;;
+    dangling) echo vault-unmounted; return ;;
+  esac
+  if migration_in_progress "$VAULT_NAME" "$home"; then
+    echo migrating; return
+  fi
+  if [ ! -d "$(vault_state_dir "$home")" ]; then
+    echo no-state-dir; return
+  fi
+  for r in "$@"; do
+    [ -n "$r" ] || continue
+    if legacy_archive_names_root "$r"; then
+      echo legacy; return
+    fi
+  done
+  echo vault
+}
+
+# Is an ar* a PLAIN side's on this node? One rule, shared by
+# `vera migrate-state`'s vault pass (which moves such archives into the
+# vault) and `vera clean` (which reports them and hands them to that pass),
+# so the two can never disagree about what goes into the vault.
+#
+# An ar* is a plain side's when its own root and every same-host root of its
+# pair (R4: an SSD pair keeps both archives together) exist and lie outside
+# every mounted container. Returns:
+#   0  plain side
+#   1  a root lies inside a mounted container (the container's business)
+#   2  a root does not exist; prints that root (dead or absent: not moved)
+# Args: rh rp h1 p1 h2 p2 mountpoint...   (header fields, then the local
+# veracrypt mount points)
+plain_side_archive() {
+  local rh="$1" rp="$2" h1="$3" p1="$4" h2="$5" p2="$6" oh op r real mp mreal
+  shift 6
+  if [ "$h1" = "$rh" ] && [ "$p1" = "$rp" ]; then
+    oh="$h2"; op="$p2"
+  else
+    oh="$h1"; op="$p1"
+  fi
+  local roots=("$rp")
+  [ "$oh" = "$rh" ] && roots+=("$op")
+  for r in "${roots[@]}"; do
+    if [ ! -d "$r" ]; then
+      printf '%s\n' "$r"
+      return 2
+    fi
+    real=$(cd -P "$r" && pwd -P) || return 2
+    for mp in "$@"; do
+      mreal=$(cd -P "$mp" 2>/dev/null && pwd -P) || continue
+      case "$real" in "$mreal"|"$mreal"/*) return 1 ;; esac
+    done
+  done
+  return 0
+}
+
+# The same rule for a PEER's plain side, from remote_d_peer_probe's vault
+# fields. <listed> is true when the peer's veracrypt mounted
+# list names the vault; a resolving $HOME/vera-state that is not listed is
+# treated as not mounted rather than trusted. Prints the same words as
+# plain_side_placement.
+# Args: vault_kind vault_state_exists vault_migrating legacy_mine listed
+peer_plain_placement() {
+  local vk="$1" ve="$2" vm="$3" lm="$4" listed="$5"
+  if [ "$vk" = link ] && [ "$listed" = true ]; then
+    if [ "$vm" = 1 ]; then echo migrating
+    elif [ "$lm" = 1 ]; then echo legacy
+    elif [ "$ve" = 0 ]; then echo no-state-dir
+    else echo vault
+    fi
+  elif [ "$vk" = link ] || [ "$vk" = dangling ]; then
+    echo vault-unmounted
+  else
+    echo no-vault
+  fi
+}
+
 # True when $HOME/<name> is the project's mount symlink, which is what makes
 # the derivation above land inside a container.
 #
@@ -636,6 +836,25 @@ container_profile_path() {
 # relocated -- footgun 3's exact shape, silent.
 is_container_symlink() {
   [ -L "${2:-$HOME}/$1" ]
+}
+
+# 0 when <base>/<name> is a symlink that resolves to <mp>/<name> for one of
+# the given veracrypt mount points whose basename is <name> -- the layout
+# `vera mount` creates, and the only one where <base>/<name>/.. (the state
+# directory's parent) lies inside the container. A symlink pointing anywhere
+# else would put "in-container" state in a plaintext directory beside its
+# target, so the placement rule in vera sync, vera migrate-state and vera
+# diag sync all use this one test. Args: name base mountpoint...
+symlink_into_mount() {
+  local name="$1" base="$2" real mp
+  shift 2
+  [ -L "$base/$name" ] || return 1
+  real=$(cd -P "$base/$name" 2>/dev/null && pwd -P) || return 1
+  for mp in "$@"; do
+    [ "$(basename "$mp")" = "$name" ] || continue
+    [ "$(cd -P "$mp/$name" 2>/dev/null && pwd -P)" = "$real" ] && return 0
+  done
+  return 1
 }
 
 # The two-layer quoted expression every remote channel uses for a container's
@@ -689,8 +908,17 @@ header_fields_name_root() {
 # names the container's current resolved root: the container has synced
 # from here before, whatever ~/.vera-sync says.
 legacy_archive_names_container() {
-  local name="$1" home="${2:-$HOME}" root dir f hdr rh rp h1 p1 h2 p2
+  local name="$1" home="${2:-$HOME}" root
   root=$(cd -P "$home/$name" 2>/dev/null && pwd -P) || return 1
+  legacy_archive_names_root "$root"
+}
+
+# The same test for an already-resolved root: used for a plain
+# side, whose roots are not all reached as $HOME/<name> (an SSD pair's second
+# root is on the SSD).
+legacy_archive_names_root() {
+  local root="$1" dir f hdr rh rp h1 p1 h2 p2
+  [ -n "$root" ] || return 1
   dir=$(find_unison_dir)
   [ -d "$dir" ] || return 1
   for f in "$dir"/ar*; do
@@ -871,6 +1099,77 @@ remote_state_probe() {
     fi
     printf '%s %s %s %s %s\n' \"\$ex\" \"\$sc\" \"\$lc\" \"\$mp\" \"\$lm\"
   "
+}
+
+# Everything the initiator needs about a `-d` peer, in ONE round trip
+# (superseding the earlier remote_root_kind): what the peer's
+# $HOME/<name> is -- link (a resolving symlink, a mounted container's mount
+# symlink), dangling, dir (a plain directory) or none -- and the facts D5/D6
+# place a plain peer side by. Prints
+#   <kind> <vault> <vault_state_exists:0|1> <vault_migrating:0|1> <legacy_mine:0|1>
+# and returns 0, where <vault> is what the peer's $HOME/vera-state is:
+#   link      a symlink that resolves to a directory (a mounted vault)
+#   dangling  a symlink that does not resolve (vault exists, not mounted)
+#   other     something that is not a symlink -- never treated as a vault,
+#             since dictating it would put state in a plaintext directory
+#   none      nothing there (the peer has never mounted a vault)
+# legacy_mine is remote_state_probe's field 5 for this root: some ar* in the
+# peer's default unison dir has the peer's resolved root for <name> as its own
+# root, so the peer's half of the pair has not moved yet.
+#
+# Returns 1, printing nothing, when the peer cannot be asked or the reply is
+# not understood; callers skip the repo (the peer's archive location is
+# unknown). The name goes through shell_quote.
+remote_d_peer_probe() {
+  local host="$1" name_q vault_expr reply
+  name_q=$(shell_quote "$2")
+  vault_expr=$(remote_state_dir_expr "$VAULT_NAME")
+  reply=$(ssh -o BatchMode=yes "$host" "
+    p=\"\$HOME\"/$name_q
+    if [ -L \"\$p\" ]; then
+      if [ -d \"\$p\" ]; then k=link; else k=dangling; fi
+    elif [ -d \"\$p\" ]; then
+      k=dir
+    else
+      k=none
+    fi
+    v=\"\$HOME\"/$VAULT_NAME
+    if [ -L \"\$v\" ]; then
+      if [ -d \"\$v\" ]; then vk=link; else vk=dangling; fi
+    elif [ -e \"\$v\" ]; then
+      vk=other
+    else
+      vk=none
+    fi
+    d=$vault_expr
+    if [ \"\$vk\" = link ] && [ -d \"\$d\" ]; then ve=1; else ve=0; fi
+    if [ \"\$vk\" = link ] && [ -d \"\$d/$MIGRATE_STAGING_NAME\" ]; then vm=1; else vm=0; fi
+    if [ -d \"\$HOME/.unison\" ]; then
+      l=\"\$HOME/.unison\"
+    elif [ \"\$(uname)\" = Darwin ]; then
+      l=\"\$HOME/Library/Application Support/Unison\"
+    else
+      l=\"\$HOME/.unison\"
+    fi
+    lm=0
+    r=\$(cd -P \"\$p\" 2>/dev/null && pwd -P)
+    if [ -n \"\$r\" ]; then
+      for f in \"\$l\"/ar*; do
+        [ -f \"\$f\" ] || continue
+        h=\$(head -c 65536 \"\$f\" 2>/dev/null | LC_ALL=C sed -n 2p)
+        case \"\$h\" in
+          \"Archive for root //\"*\"/\$r synchronizing roots \"*) lm=1; break ;;
+        esac
+      done
+    fi
+    printf '%s %s %s %s %s\n' \"\$k\" \"\$vk\" \"\$ve\" \"\$vm\" \"\$lm\"
+  ") || return 1
+  local k vk ve vm lm extra
+  read -r k vk ve vm lm extra <<< "$reply"
+  case "$k" in link|dangling|dir|none) ;; *) return 1 ;; esac
+  case "$vk" in link|dangling|other|none) ;; *) return 1 ;; esac
+  [[ "$ve" =~ ^[01]$ && "$vm" =~ ^[01]$ && "$lm" =~ ^[01]$ && -z "$extra" ]] || return 1
+  printf '%s %s %s %s %s\n' "$k" "$vk" "$ve" "$vm" "$lm"
 }
 
 # Read the last assignment of a scalar preference from a unison profile.
