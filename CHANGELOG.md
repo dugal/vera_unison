@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v2.4.1] - 2026-12-03
+
+### Added
+- Added `vera clean --retire-dir <path>` (repeatable) to delete stray unison state one path at a time. The path must appear in that run's stray list, or the run exits 1 with nothing changed. It follows the existing confirmation, `--yes`, `--dry-run` and `--keep` rules, and cannot be combined with `--retire`.
+
+### Fixed
+- Fixed `vera clean`, `vera diag sync` and the residue inventory missing stray unison state: a `.unison` directory under `$HOME` other than the one in use (such as `~/home/.unison`), and `unison.log*` files below `$HOME`'s top level. They are now listed with their details (number of entries, size, newest write, unison state-file count, and the sync roots their archives name). They are listed only; a plain run never deletes them. `~/Library` and `~/.Trash` are not searched, and the search never follows symlinks or crosses onto another volume.
+
 ## [v2.4.0] - 2026-12-02
 
 ### Added

@@ -219,6 +219,43 @@ else
   fail "container peer of a plain side not probed"; echo "$out"
 fi
 
+# The residue section reports stray unison state -- a `.unison` dir
+# other than the one in use, with its facts, and a deep unison.log -- each
+# with the --retire-dir hint; with none, the none line names stray state.
+# Its own $HOME with no containers under it: the fixture's container mounts
+# above are plain dirs on $HOME's device, so the -xdev walk would enter them,
+# which a real mount never allows (test_stray_state.sh covers the boundary).
+H2="$TEST_DIR/home2"
+mkdir -p "$H2/.unison"
+run_diag2() {
+  PATH="$BIN:$PATH" HOME="$H2" UNISON="$H2/.unison" \
+    "$PROJECT_ROOT/bin/vera_diag.sh" sync 2>&1 </dev/null
+}
+residue() { awk '/^== residue/ {on=1} on' <<< "$1"; }
+res=$(residue "$(run_diag2)")
+if grep -qF "none (no dormant unison dir, no stray unison.log, no stray unison state)" <<< "$res"; then
+  pass "no stray state: the none line names it"
+else
+  fail "none line missing or misworded"; echo "$res"
+fi
+mkdir -p "$H2/home/.unison/bak-arch" "$H2/deep/er"
+printf 'Unison archive format 22\nArchive for root //oldhost//Users/test/home synchronizing roots //gone//Users/test/home, //oldhost//Users/test/home\n' \
+  > "$H2/home/.unison/ar0a1b2c3d"
+: > "$H2/home/.unison/lk0a1b2c3d"
+: > "$H2/deep/er/unison.log"
+res=$(residue "$(run_diag2)")
+if grep -qE "stray unison dir +$H2/home/.unison \(3 entries, .*2 unison state file\(s\)\)" <<< "$res" \
+   && grep -qF "archive /Users/test/home <-> //gone//Users/test/home" <<< "$res" \
+   && grep -qE "stray unison log +$H2/deep/er/unison.log \(" <<< "$res" \
+   && grep -qF "vera clean --retire-dir '$H2/home/.unison'" <<< "$res" \
+   && grep -qF "vera clean --retire-dir '$H2/deep/er/unison.log'" <<< "$res" \
+   && ! grep -qF "$H2/.unison " <<< "$res" \
+   && ! grep -qF "none (" <<< "$res"; then
+  pass "stray dir and deep log reported with facts and a --retire-dir hint"
+else
+  fail "stray unison state not reported"; echo "$res"
+fi
+
 if [ "$FAILED" -eq 0 ]; then
   echo "Test passed: vera diag sync reports placement without a sync record."
   exit 0

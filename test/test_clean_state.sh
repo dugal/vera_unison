@@ -243,7 +243,7 @@ if [ "$DARWIN" = true ]; then
 fi
 run_clean --yes >/dev/null
 res=$(awk '/^== residue/ {on=1} on' <<< "$(run_diag)")
-grep -q "none (no dormant unison dir, no stray unison.log)" <<< "$res" \
+grep -qF "none (no dormant unison dir, no stray unison.log, no stray unison state)" <<< "$res" \
   && pass "diag reports residue, and none after vera clean" || fail "diag after clean: $res"
 
 if [ "$FAILED" -ne 0 ]; then

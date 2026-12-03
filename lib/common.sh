@@ -581,6 +581,177 @@ stray_unison_logs() {
   done
 }
 
+# ---------------------------------------------------------------------------
+# Stray unison state -- `.unison` dirs and logs nothing reads
+# ---------------------------------------------------------------------------
+
+# Paths below $HOME the stray-state walk never enters, resolved, one per
+# line. $HOME/Library: CloudStorage mounts there hang a walk, and the
+# Library unison dir is already the dormant class. $HOME/.Trash: whatever is
+# there is already on its way out. A function, not a literal, so one place
+# names the pruned set.
+stray_prune_paths() {
+  local home="$1"
+  printf '%s\n' "$home/Library" "$home/.Trash"
+}
+
+# Print stray unison state under $HOME, one item per line as `<kind> <path>`
+# (kind `dir` or `log`; the path is the rest of the line, resolved):
+#   dir  -- a `.unison` directory other than the unison dirs in use and the
+#           dormant dir. A deliberate non-vera setup ($UNISON pointing at one
+#           of them in another shell) looks the same, so callers report these
+#           and delete only on an explicit per-path request, never by default.
+#   log  -- a unison.log* file outside $HOME's top level (those are
+#           stray_unison_logs), outside the dirs in use and the dormant dir,
+#           and outside every reported dir (a dir is reported whole).
+# One `find -xdev` walk with no depth limit: never descends into a mount (a
+# container's own state dir is on the container's device), never follows a
+# symlink (find's default -P; `-type d` is false for a symlinked `.unison`).
+stray_unison_state() {
+  local home d r f skip p
+  home=$(cd -P "$HOME" 2>/dev/null && pwd -P) || return 0
+
+  local -a known=() prune=() dirs=() logs=() expr=()
+  while IFS= read -r d; do [ -n "$d" ] && known+=("$d"); done \
+    < <(unison_dirs_in_use; dormant_unison_dir)
+  while IFS= read -r p; do [ -n "$p" ] && prune+=("$p"); done \
+    < <(stray_prune_paths "$home")
+
+  for p in "${prune[@]}"; do
+    expr+=(-path "$p" -prune -o)
+  done
+  while IFS= read -r f; do
+    case "$f" in
+      */.unison) dirs+=("$f") ;;
+      *) logs+=("$f") ;;
+    esac
+  done < <(find "$home" -xdev "${expr[@]}" \
+             \( -type d -name .unison -print \) -o \
+             \( -type f -name 'unison.log*' -print \) 2>/dev/null)
+
+  local -a stray=()
+  for d in ${dirs[@]+"${dirs[@]}"}; do
+    r=$(cd -P "$d" 2>/dev/null && pwd -P) || continue
+    skip=false
+    for p in ${known[@]+"${known[@]}"}; do
+      [ "$r" = "$p" ] && { skip=true; break; }
+    done
+    [ "$skip" = true ] && continue
+    stray+=("$r")
+    printf 'dir %s\n' "$r"
+  done
+
+  for f in ${logs[@]+"${logs[@]}"}; do
+    [ "$(dirname "$f")" = "$home" ] && continue
+    skip=false
+    for p in ${known[@]+"${known[@]}"} ${stray[@]+"${stray[@]}"}; do
+      case "$f" in "$p"/*) skip=true; break ;; esac
+    done
+    [ "$skip" = true ] && continue
+    printf 'log %s\n' "$f"
+  done
+}
+
+# True for a unison state file name: ar/fp/sc/lk followed by a hex name of
+# any length (32-hex today, 8-hex in pre-2.x layouts).
+is_unison_state_name() {
+  [[ "$1" =~ ^(ar|fp|sc|lk)[0-9a-fA-F]+$ ]]
+}
+
+# Facts about one stray path, for a report: one `<key> <value>` line each.
+#   entries <n>       entries below it, recursively (1 for a file)
+#   size_kb <n>       du -sk
+#   newest <date>     newest file mtime in it, or the file's (YYYY-MM-DD);
+#                     `-` when it holds no files
+#   state <n>         ar/fp/sc/lk files with hex names, recursively
+#   unrecognized <n>  ar* state files whose header archive_header_roots
+#                     cannot read
+#   root <pair>       one line per distinct pair its archives name,
+#                     `<own root> <-> //<host>/<path>`
+# Archive roots come from headers only; never `unison -showarchive`, which
+# runs a real sync.
+stray_path_facts() {
+  local path="$1" n newest=0 m f base hdr rh rp h1 p1 h2 p2 other
+  local state=0 unrec=0 seen="" pair
+  if [ -d "$path" ]; then
+    n=$(find "$path" -mindepth 1 2>/dev/null | wc -l | tr -d ' ')
+  else
+    n=1
+  fi
+  printf 'entries %s\n' "$n"
+  printf 'size_kb %s\n' "$(du -sk "$path" 2>/dev/null | awk '{print $1}')"
+
+  local -a roots=()
+  while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    m=$(stat -f '%m' "$f" 2>/dev/null || stat -c '%Y' "$f" 2>/dev/null || echo 0)
+    [ "$m" -gt "$newest" ] && newest=$m
+    base=${f##*/}
+    is_unison_state_name "$base" || continue
+    state=$((state + 1))
+    case "$base" in ar*) ;; *) continue ;; esac
+    if ! hdr=$(archive_header_roots "$f"); then
+      unrec=$((unrec + 1)); continue
+    fi
+    {
+      IFS= read -r rh; IFS= read -r rp
+      IFS= read -r h1; IFS= read -r p1
+      IFS= read -r h2; IFS= read -r p2
+    } <<< "$hdr"
+    if [ "$h1" = "$rh" ] && [ "$p1" = "$rp" ]; then
+      other="//$h2/$p2"
+    else
+      other="//$h1/$p1"
+    fi
+    pair="$rp <-> $other"
+    case "$seen" in *"|$pair|"*) continue ;; esac
+    seen="$seen|$pair|"
+    roots+=("$pair")
+  done < <(find "$path" 2>/dev/null)
+
+  if [ "$newest" -eq 0 ]; then
+    printf 'newest -\n'   # no files below it: no date to report
+  else
+    printf 'newest %s\n' "$(date -r "$newest" '+%Y-%m-%d' 2>/dev/null || date -d "@$newest" '+%Y-%m-%d' 2>/dev/null)"
+  fi
+  printf 'state %s\n' "$state"
+  printf 'unrecognized %s\n' "$unrec"
+  for pair in ${roots[@]+"${roots[@]}"}; do
+    printf 'root %s\n' "$pair"
+  done
+}
+
+# stray_path_facts for a report: a one-line summary first -- for a dir
+# `<n> entries, <n> KB, newest <date>, <n> unison state file(s)` (plus
+# `, <n> unrecognized` when any), for a file `<n> KB, last written <date>`
+# -- then the `root <pair>` lines unchanged.
+# Shared by `vera clean` and `vera diag sync` so both say the same thing.
+stray_path_summary() {
+  local k v entries="" size="" newest="" state="" unrec=0
+  local -a roots=()
+  while IFS=' ' read -r k v; do
+    case "$k" in
+      entries) entries=$v ;;
+      size_kb) size=$v ;;
+      newest) newest=$v ;;
+      state) state=$v ;;
+      unrecognized) unrec=$v ;;
+      root) roots+=("$v") ;;
+    esac
+  done < <(stray_path_facts "$1")
+  local line
+  if [ -d "$1" ]; then
+    line="${entries:-?} entries, ${size:-?} KB, newest ${newest:-?}, ${state:-0} unison state file(s)"
+    [ "$unrec" -gt 0 ] 2>/dev/null && line="$line, $unrec unrecognized"
+  else
+    line="${size:-?} KB, last written ${newest:-?}"
+  fi
+  printf '%s\n' "$line"
+  for v in ${roots[@]+"${roots[@]}"}; do
+    printf 'root %s\n' "$v"
+  done
+}
+
 # Echo the local archive hash of the most recently touched ar* file in
 # unison's archive-dir. Empty if none exists.
 #

@@ -34,6 +34,14 @@
 #                     (--retire <hash>), a plain delete that records nothing,
 #                     because a record would itself be residue outside the
 #                     containers.
+#   stray          -- unison state nothing vera reads: `.unison`
+#                     dirs under $HOME other than the dirs in use and the
+#                     dormant dir, and unison.log* below $HOME's top level
+#                     outside them (stray_unison_state, one `find -xdev`
+#                     walk). A deliberate non-vera unison setup looks the
+#                     same, so these are report-only and never in the dead
+#                     set; --retire-dir <path> deletes exactly the named
+#                     paths, each of which must be listed in the same run.
 #   report-only    -- outside vera's hands (local snapshots, Time Machine,
 #                     VeraCrypt favourites) and archives whose header is not
 #                     recognized; printed with the commands to act on them.
@@ -57,7 +65,8 @@
 
 usage() {
   cat <<EOF
-Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep] [--retire <hash>]... [-h|--help]
+Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep]
+         [--retire <hash>... | --retire-dir <path>...] [-h|--help]
   Remove vera's own plaintext unison residue on this node. Lists every item,
   classified, then deletes only dead residue -- state unison will never read
   again -- after one confirmation. Live archives of plain (-d) directories
@@ -75,6 +84,10 @@ Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep] [--retire <hash>]... [-h|--
                    synced in ${STALE_DAYS_HELP}+ days. Repeatable; 'ar<hash>' is accepted too.
                    Only retire a pair whose peer is really gone: if the peer
                    syncs it again, unison starts over as a first sync.
+  --retire-dir <path>
+                   Delete exactly this stray unison state (a .unison dir or a
+                   unison.log*) and nothing else; it must be listed as stray
+                   in this run. Repeatable; not combined with --retire.
   -h, --help       Show this help and exit.
 
   Classes:
@@ -86,12 +99,17 @@ Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep] [--retire <hash>]... [-h|--
     not synced in ${STALE_DAYS_HELP}+ days
                       kept; vera cannot tell whether the peer is gone --
                       a prompt to look, not evidence
+    stray             report-only: .unison dirs under \$HOME other than the
+                      ones in use, and unison.log* below \$HOME's top level;
+                      nothing vera reads, but a non-vera unison setup looks
+                      the same -- delete one with --retire-dir <path>
     report-only       outside vera's hands; printed with commands
 
 Examples:
   ${VERA_PROG:-$0} --dry-run             # show what would be deleted; change nothing
   ${VERA_PROG:-$0}                       # delete dead residue after one confirmation
   ${VERA_PROG:-$0} --retire 0123abcd     # delete one archive whose peer is gone
+  ${VERA_PROG:-$0} --retire-dir ~/home/.unison   # delete one listed stray dir
 EOF
 }
 
@@ -113,7 +131,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.4.0"
+VERSION="v2.4.1"
 
 # An archive not written for this many days is listed as not synced lately.
 STALE_DAYS=90
@@ -123,6 +141,7 @@ DRY_RUN=false
 ASSUME_YES=false
 KEEP=false
 RETIRE=()
+RETIRE_DIRS=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -137,9 +156,20 @@ while [ $# -gt 0 ]; do
         usage >&2; exit 1
       fi
       RETIRE+=("${2#ar}"); shift 2 ;;
+    --retire-dir)
+      if [ $# -lt 2 ] || [ -z "$2" ]; then
+        error_msg "--retire-dir needs a path."
+        usage >&2; exit 1
+      fi
+      RETIRE_DIRS+=("$2"); shift 2 ;;
     *) error_msg "Unknown argument '$1'."; usage >&2; exit 1 ;;
   esac
 done
+
+if [ ${#RETIRE[@]} -gt 0 ] && [ ${#RETIRE_DIRS[@]} -gt 0 ]; then
+  error_msg "--retire and --retire-dir act on named items; use one per run."
+  exit 1
+fi
 
 for h in ${RETIRE+"${RETIRE[@]}"}; do
   if ! [[ "$h" =~ ^[A-Za-z0-9]+$ ]]; then
@@ -361,6 +391,65 @@ for dir in ${IN_USE+"${IN_USE[@]}"}; do
   done
 done
 
+# Stray unison state: report-only, never dead. Parallel arrays of
+# kind (dir|log) and resolved path.
+STRAY_KIND=(); STRAY_PATH=()
+while IFS= read -r _line; do
+  [ -n "$_line" ] || continue
+  STRAY_KIND+=("${_line%% *}"); STRAY_PATH+=("${_line#* }")
+done < <(stray_unison_state)
+
+# Print one stray item with its facts, indented. Args: kind path
+print_stray() {
+  local kind="$1" p="$2" first=true l
+  echo "  $kind  $p"
+  while IFS= read -r l; do
+    if [ "$first" = true ]; then echo "        $l"; first=false
+    else echo "        archive ${l#root }"; fi
+  done < <(stray_path_summary "$p")
+}
+
+# Resolve a path the operator named: the directory part through cd -P, so a
+# symlinked or relative spelling matches the walk's resolved form.
+resolve_named_path() {
+  local p="$1" d
+  if [ -d "$p" ]; then
+    (cd -P "$p" 2>/dev/null && pwd -P)
+  elif [ -e "$p" ]; then
+    d=$(cd -P "$(dirname "$p")" 2>/dev/null && pwd -P) || return 1
+    printf '%s/%s\n' "$d" "$(basename "$p")"
+  else
+    return 1
+  fi
+}
+
+#############################################################################
+# --retire-dir: every named path must be listed as stray in this run.
+#############################################################################
+RDIR_KIND=(); RDIR_PATH=()
+if [ ${#RETIRE_DIRS[@]} -gt 0 ]; then
+  bad=false
+  for p in "${RETIRE_DIRS[@]}"; do
+    if ! r=$(resolve_named_path "$p"); then
+      error_msg "--retire-dir '$p' does not exist."
+      bad=true; continue
+    fi
+    found=""
+    for i in ${STRAY_PATH+"${!STRAY_PATH[@]}"}; do
+      [ "${STRAY_PATH[i]}" = "$r" ] && { found=$i; break; }
+    done
+    if [ -z "$found" ]; then
+      error_msg "--retire-dir '$p' is not listed as stray unison state in this run; refusing. Run 'vera clean --dry-run' for the list."
+      bad=true; continue
+    fi
+    dup=false
+    for q in ${RDIR_PATH+"${RDIR_PATH[@]}"}; do [ "$q" = "$r" ] && dup=true; done
+    [ "$dup" = true ] && continue
+    RDIR_KIND+=("${STRAY_KIND[found]}"); RDIR_PATH+=("$r")
+  done
+  [ "$bad" = true ] && exit 1
+fi
+
 #############################################################################
 # --retire: resolve the named archives before anything else happens.
 #############################################################################
@@ -420,6 +509,16 @@ if [ ${#RETIRE[@]} -gt 0 ]; then
   echo "deleted on one side since the last sync come back, or the sync fails with"
   echo "\"inconsistent state\" if the peer still holds its half. vera cannot tell"
   echo "whether the peer is gone. Only retire a pair whose peer is really gone."
+elif [ ${#RETIRE_DIRS[@]} -gt 0 ]; then
+  if [ "$KEEP" = true ]; then
+    echo "Retire stray unison state (moved into the state vault, --keep):"
+  else
+    echo "Retire stray unison state (delete):"
+  fi
+  for i in "${!RDIR_PATH[@]}"; do print_stray "${RDIR_KIND[i]}" "${RDIR_PATH[i]}"; done
+  echo
+  echo "vera never reads these, but a unison setup outside vera could: make sure"
+  echo "nothing points UNISON at them before removing them."
 else
   if [ "$KEEP" = true ]; then
     echo "Dead (moved into the state vault after confirmation, --keep):"
@@ -458,6 +557,11 @@ else
     for l in "${RETIRED[@]}"; do echo "  $l"; done
   fi
   echo
+  echo "Stray unison state (report-only; delete with --retire-dir <path>):"
+  if [ ${#STRAY_PATH[@]} -eq 0 ]; then echo "  none"; else
+    for i in "${!STRAY_PATH[@]}"; do print_stray "${STRAY_KIND[i]}" "${STRAY_PATH[i]}"; done
+  fi
+  echo
   echo "Report only (outside vera's hands):"
   for l in ${REPORT+"${REPORT[@]}"}; do echo "  $l"; done
   echo "  APFS local snapshots keep deleted files for about 24 hours:"
@@ -485,6 +589,8 @@ echo
 N_VAULT=0
 if [ ${#RETIRE[@]} -gt 0 ]; then
   TARGETS=("${RETIRE_FILES[@]}")
+elif [ ${#RETIRE_DIRS[@]} -gt 0 ]; then
+  TARGETS=("${RDIR_PATH[@]}")
 else
   TARGETS=(${DEAD_PATH+"${DEAD_PATH[@]}"})
   N_VAULT=${#TO_VAULT[@]}
@@ -556,6 +662,23 @@ done_n=0
 if [ ${#RETIRE[@]} -gt 0 ]; then
   for f in "${RETIRE_FILES[@]}"; do
     if remove_item file "$f"; then done_n=$((done_n + 1)); else FAILED=1; fi
+  done
+elif [ ${#RETIRE_DIRS[@]} -gt 0 ]; then
+  # Re-check at deletion time: still absolute, still under $HOME, and not a
+  # unison dir in use (or inside one) now.
+  for i in "${!RDIR_PATH[@]}"; do
+    p="${RDIR_PATH[i]}"; ok=true
+    case "$p" in "$HOME_REAL"/?*) ;; *) ok=false ;; esac
+    while IFS= read -r u; do
+      case "$p" in "$u"|"$u"/*) ok=false ;; esac
+    done < <(unison_dirs_in_use)
+    if [ "$ok" != true ]; then
+      warn_msg "'$p' is no longer stray; left in place."
+      FAILED=1; continue
+    fi
+    [ -e "$p" ] || continue
+    kind=file; [ "${RDIR_KIND[i]}" = dir ] && kind=dir
+    if remove_item "$kind" "$p"; then done_n=$((done_n + 1)); else FAILED=1; fi
   done
 else
   for i in ${DEAD_PATH+"${!DEAD_PATH[@]}"}; do

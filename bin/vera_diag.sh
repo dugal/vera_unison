@@ -97,7 +97,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.4.0"
+VERSION="v2.4.1"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -742,14 +742,18 @@ cmd_profile() {
 
 # Node-level residue outside the unison directories in use -- the
 # dormant unison directory and stray unison logs -- so a node cannot read
-# "relocated everywhere" while still holding them. Local only.
+# "relocated everywhere" while still holding them. It also reports stray unison
+# state: `.unison` dirs nothing reads and unison.log* below $HOME's top level
+# (stray_unison_state), report-only, with the per-path `vera clean
+# --retire-dir` hint. Local only.
 print_residue_diag() {
-  local dormant logs f
+  local dormant logs stray f kind p first l
   dormant=$(dormant_unison_dir)
   logs=$(stray_unison_logs)
+  stray=$(stray_unison_state)
   echo "== residue (this node) =="
-  if [ -z "$dormant" ] && [ -z "$logs" ]; then
-    printf '  %-24s %s\n' "residue" "none (no dormant unison dir, no stray unison.log)"
+  if [ -z "$dormant" ] && [ -z "$logs" ] && [ -z "$stray" ]; then
+    printf '  %-24s %s\n' "residue" "none (no dormant unison dir, no stray unison.log, no stray unison state)"
     return 0
   fi
   if [ -n "$dormant" ]; then
@@ -759,7 +763,22 @@ print_residue_diag() {
     [ -n "$f" ] || continue
     printf '  %-24s %s\n' "stray log" "$f ($(human_size "$(stat -f '%z' "$f" 2>/dev/null || stat -c '%s' "$f" 2>/dev/null)"))"
   done <<< "$logs"
-  echo "  - remove with 'vera clean' (dry run first: 'vera clean --dry-run')"
+  if [ -n "$dormant" ] || [ -n "$logs" ]; then
+    echo "  - remove with 'vera clean' (dry run first: 'vera clean --dry-run')"
+  fi
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    kind=${l%% *}; p=${l#* }
+    first=true
+    while IFS= read -r f; do
+      if [ "$first" = true ]; then
+        printf '  %-24s %s (%s)\n' "stray unison $kind" "$p" "$f"; first=false
+      else
+        printf '  %-24s %s\n' "" "archive ${f#root }"
+      fi
+    done < <(stray_path_summary "$p")
+    printf '  %-24s %s\n' "" "- report-only; delete with: vera clean --retire-dir $(shell_quote "$p")"
+  done <<< "$stray"
 }
 
 cmd_sync() {

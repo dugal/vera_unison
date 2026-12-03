@@ -919,9 +919,10 @@ recorded roots from its header.
 vera clean --dry-run             # list everything, classified; change nothing
 vera clean                       # delete dead residue after one confirmation
 vera clean --retire 0123abcd     # delete one archive whose peer is gone
+vera clean --retire-dir ~/home/.unison   # delete one listed stray directory
 ```
 
-It sorts what it finds into four groups:
+It sorts what it finds into five groups:
 
 - **Dead** -- state Unison will never read again: a dormant Unison directory
   (normally `~/Library/Application Support/Unison` once `~/.unison` exists),
@@ -936,6 +937,20 @@ It sorts what it finds into four groups:
   peer is gone. If you know it is, `--retire <hash>` deletes exactly that
   archive and its companions. If the peer does sync it again, Unison starts
   over as on a first sync.
+- **Stray Unison state** -- `.unison` directories elsewhere under your home
+  directory than the one Unison uses (for example a copy that was synced
+  into a subdirectory), and `unison.log*` files below the top level of your
+  home directory. vera never reads them, but a Unison setup of your own
+  looks exactly the same, so they are listed, never deleted by default.
+  Each is shown with its size, newest change, how many Unison state files it
+  holds and which directories its archives name, so you can decide.
+  `--retire-dir <path>` deletes exactly that path, and only if this run
+  lists it as stray; any other path is refused with nothing changed. It
+  follows the same confirmation, `--yes`, `--dry-run` and `--keep` rules as
+  dead residue, and cannot be combined with `--retire` in one run. The
+  search covers all of your home directory except `~/Library` and the
+  Trash, does not follow symlinks and does not enter mounted volumes, so on
+  a large home directory it can take a while.
 - **Report-only** -- outside vera's hands, printed with the commands to deal
   with them yourself (below).
 
@@ -949,8 +964,9 @@ your local undo window. Whether a Time Machine destination also keeps a copy
 depends on Time Machine's own retention; `vera clean` prints the
 `tmutil isexcluded` check for each Unison directory and `~/.vera-sync`.
 
-`vera diag sync` also reports a dormant Unison directory and stray
-`unison.log` files, so a machine cannot look clean while keeping them.
+`vera diag sync` also reports a dormant Unison directory, stray
+`unison.log` files and stray Unison state (with the `vera clean --retire-dir`
+command for each), so a machine cannot look clean while keeping them.
 
 ### What stays, by design
 
@@ -1069,8 +1085,10 @@ container), `vault` (a plain directory whose state is in the state vault),
 migration in progress (`vera sync` skips it). Placement is read from the
 archives themselves, so it works on a machine that only ever receives syncs
 and so keeps no sync records; there the cache comparisons are skipped. It
-also lists residue `vera clean` would remove: a dormant Unison directory and
-stray `unison.log` files.
+also lists residue: a dormant Unison directory and stray `unison.log` files,
+which `vera clean` removes, and stray Unison state elsewhere under your home
+directory, which it only reports (each with the `vera clean --retire-dir`
+command that deletes it).
 
 `vera diag profile` compares the global seed template and each mounted
 container's `vera-sync.prf` against the current baseline and prints the
