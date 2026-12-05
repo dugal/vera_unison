@@ -8,8 +8,8 @@
 #
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} -s <size> [-v <volume_directory>] [-m <mount_directory>] [--stdin] [-D|-E] [-h] <container_name>"
-  echo "       ${VERA_PROG:-$0} --vault [-s <size>] [-v <volume_directory>] [-m <mount_directory>] [--stdin] [-D|-E]"
+  echo "Usage: ${VERA_PROG:-$0} -s <size> [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run] [-h] <container_name>"
+  echo "       ${VERA_PROG:-$0} --vault [-s <size>] [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run]"
   echo "  -s <size>          Container size (e.g., 10M, 1G); with --vault, default 256M"
   echo "  --vault            Create this node's state vault, the container named"
   echo "                     'vera-state' that holds the unison state of plain"
@@ -19,10 +19,10 @@ usage() {
   echo "  -m <dir>           Mount directory (default: mount)"
   echo "  --stdin            Read the container password from stdin (one line)"
   echo "                     instead of prompting; forwarded to veracrypt via"
-  echo "                     --stdin so it never appears in 'ps' or -D/-E output."
+  echo "                     --stdin so it never appears in 'ps' or debug output."
   echo "                     \$VERA_PASSWORD is an env fallback. Default: prompt."
-  echo "  -D                 Debug level 1 (print+run)"
-  echo "  -E                 Debug level 2 (print+skip)"
+  echo "  --debug            Print each command, then run it"
+  echo "  --dry-run          Print each command, do not run it (not with --debug)"
   echo "  -h                 Show this help and exit"
   echo "  container_name     filename of veracrypt container to create"
   echo "Examples:"
@@ -48,7 +48,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.4.1"
+VERSION="v3.0.1"
 
 # Default variables
 VOLUME_DIR="volume"
@@ -57,8 +57,8 @@ SIZE=""
 DEBUG_LEVEL=0
 QUIET_MODE=false
 
-# strip the long-form --stdin flag before getopts (which only handles
-# short options). USE_STDIN drives non-interactive password passthrough.
+# strip the long-form flags before getopts (which only handles
+# short options); v3.0.0 adds --debug / --dry-run. USE_STDIN drives non-interactive password passthrough.
 USE_STDIN=false
 VAULT_MODE=false
 _args=()
@@ -66,6 +66,7 @@ for _a in "$@"; do
   case "$_a" in
     --stdin) USE_STDIN=true ;;
     --vault) VAULT_MODE=true ;;
+    --debug|--debug=*|--dry-run|--dry-run=*) set_debug_flag "$_a" ;;
     *) _args+=("$_a") ;;
   esac
 done
@@ -80,8 +81,7 @@ while getopts "hs:v:m:DE" opt; do
     s) SIZE="$OPTARG" ;;
     v) VOLUME_DIR="$OPTARG" ;;
     m) MOUNT_DIR="$OPTARG" ;;
-    D) DEBUG_LEVEL=1 ;;
-    E) DEBUG_LEVEL=2 ;;
+    D|E) refuse_removed_debug_flag "$opt" ;;
     *) usage >&2; exit 1 ;;
   esac
 done

@@ -14,7 +14,8 @@
 #                     fallback while ~/.unison exists), unison.log* in
 #                     $HOME and in the unison directories in use, ar*/fp*/sc*
 #                     whose LOCAL root (from the archive header) is provably
-#                     gone, fp*/sc* with no matching ar*, and stale lk*.
+#                     gone, fp*/sc* with no matching ar*, stale lk*, and the
+#                     pre-v3.0.0 sync records in ~/.vera-sync.
 #   live           -- unison still uses it, or vera cannot tell it does not
 #                     (a root on an unmounted container, a detached volume,
 #                     or cloud storage); never deleted. A plain side's
@@ -93,7 +94,7 @@ Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep]
   Classes:
     dead              deleted: the dormant unison directory, unison.log*,
                       archives whose local root is gone, orphan fp*/sc*,
-                      stale lk*
+                      stale lk*, the old ~/.vera-sync sync records
     live              never deleted; a plain side's moves into the state vault
                       when it is mounted
     not synced in ${STALE_DAYS_HELP}+ days
@@ -131,7 +132,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.4.1"
+VERSION="v3.0.1"
 
 # An archive not written for this many days is listed as not synced lately.
 STALE_DAYS=90
@@ -303,6 +304,15 @@ fi
 while IFS= read -r f; do
   [ -n "$f" ] && add_dead file "$f" "unison log"
 done < <(stray_unison_logs)
+
+# The pre-v3.0.0 sync records. Since v3.0.0 vera keeps one record per
+# target inside the container (or the state vault) and never reads or writes
+# this directory again; it names containers and their peers in plaintext.
+LEGACY_RECORDS="$HOME/.vera-sync"
+if [ -d "$LEGACY_RECORDS" ] && [ ! -L "$LEGACY_RECORDS" ]; then
+  n_files=$(find "$LEGACY_RECORDS" -type f 2>/dev/null | wc -l | tr -d ' ')
+  add_dead dir "$LEGACY_RECORDS" "pre-v3.0.0 sync records: vera no longer reads them; they name containers and peers in plaintext ($n_files file(s))"
+fi
 
 other_root() {  # <rh> <rp> <h1> <p1> <h2> <p2>
   if [ "$3" = "$1" ] && [ "$4" = "$2" ]; then echo "//$5/$6"; else echo "//$3/$4"; fi
@@ -568,7 +578,7 @@ else
   echo "      tmutil listlocalsnapshots /"
   echo "      sudo tmutil deletelocalsnapshots <date>   # machine-wide; gives up the local undo window"
   echo "  Time Machine may hold copies of unison state and sync records:"
-  tm_paths=(${IN_USE+"${IN_USE[@]}"} "$HOME/.vera-sync")
+  tm_paths=(${IN_USE+"${IN_USE[@]}"})
   [ -n "$DORMANT" ] && tm_paths+=("$DORMANT")
   for p in "${tm_paths[@]}"; do
     echo "      tmutil isexcluded $(shell_quote "$p")   # exclude: tmutil addexclusion $(shell_quote "$p")"
@@ -684,9 +694,11 @@ else
   for i in ${DEAD_PATH+"${!DEAD_PATH[@]}"}; do
     p="${DEAD_PATH[i]}"
     if [ "${DEAD_KIND[i]}" = dir ]; then
-      # Re-check at deletion time: still the dormant directory, still
-      # absolute, and ~/.unison still exists.
-      if [ "$p" != "$(dormant_unison_dir)" ] || [ "${p#/}" = "$p" ]; then
+      # Re-check at deletion time: still the dormant directory (or the
+      # legacy record directory), still absolute, and ~/.unison
+      # still exists.
+      if { [ "$p" != "$(dormant_unison_dir)" ] && [ "$p" != "$LEGACY_RECORDS" ]; } \
+         || [ "${p#/}" = "$p" ]; then
         warn_msg "'$p' is no longer dormant; left in place."
         FAILED=1; continue
       fi

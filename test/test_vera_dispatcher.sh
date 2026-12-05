@@ -1,10 +1,11 @@
 #!/bin/bash
-# Test script for the vera subcommand dispatcher and shims.
+# Test script for the vera subcommand dispatcher.
 #
 # Exercises the dispatcher's own surface (help/version/unknown-subcommand
-# routing) and shim equivalence. No mocks and no test_env.sh needed: every
-# invocation short-circuits on --help/--version or an argument error before
-# any tool touches veracrypt/unison.
+# routing) and the absence of the vera-* shims removed in v3.0.0.
+# No mocks and no test_env.sh needed: every invocation short-circuits on
+# --help/--version or an argument error before any tool touches
+# veracrypt/unison.
 
 set -u
 
@@ -42,22 +43,21 @@ echo "$err" | grep -q "unknown subcommand 'nosuch'" \
 echo "$err" | grep -q "Usage: vera <subcommand>" \
   || fail "vera nosuch stderr missing usage text"
 
-# 3. --version agreement: dispatcher, shim, routed subcommand, and the
+# 3. --version agreement: dispatcher, routed subcommands, and the
 #    underlying script all print the same stamped constant.
 v0=$("$VERA" --version)
-v1=$(./bin/vera-mount --version)
+v1=$("$VERA" mount --version)
 v2=$("$VERA" sync --version)
 v3=$(./bin/sync_volumes.sh --version)
-[ "$v0" = "$v1" ] && [ "$v0" = "$v2" ] && [ "$v0" = "$v3" ] \
-  || fail "version skew: vera=$v0 vera-mount=$v1 'vera sync'=$v2 sync_volumes.sh=$v3"
+v4=$("$VERA" diag --version)
+[ "$v0" = "$v1" ] && [ "$v0" = "$v2" ] && [ "$v0" = "$v3" ] && [ "$v0" = "$v4" ] \
+  || fail "version skew: vera=$v0 'vera mount'=$v1 'vera sync'=$v2 sync_volumes.sh=$v3 'vera diag'=$v4"
 
-# 4. Shim equivalence: shim output matches its vera <sub> equivalent.
-s1=$(./bin/vera-sync --help 2>&1); sr1=$?
-s2=$("$VERA" sync --help 2>&1); sr2=$?
-[ "$sr1" -eq "$sr2" ] && [ "$s1" = "$s2" ] \
-  || fail "vera-sync --help and vera sync --help differ (rc $sr1 vs $sr2)"
-d1=$(./bin/vera-diag --version); d2=$("$VERA" diag --version)
-[ "$d1" = "$d2" ] || fail "vera-diag --version and vera diag --version differ"
+# 4. The vera-* compatibility shims are gone (removed in v3.0.0):
+#    `vera <sub>` is the only command surface.
+for shim in vera-create vera-mount vera-unmount vera-sync vera-diag vera-selftest; do
+  [ -e "./bin/$shim" ] && fail "bin/$shim still exists (shims removed in v3.0.0)"
+done
 
 # 5. vera <sub> --help reaches the underlying script's help, exit 0, and
 #    shows the routed program name.
@@ -71,12 +71,14 @@ done
 # 6. Removed v1.x flags are rejected.
 "$VERA" mount -l >/dev/null 2>&1 && fail "vera mount -l was accepted (removed in v2.0.0)"
 [ $? -eq 1 ] || fail "vera mount -l did not exit 1"
-"$VERA" sync -V >/dev/null 2>&1 && fail "vera sync -V was accepted (renamed -A in v2.0.0)"
+"$VERA" sync -V >/dev/null 2>&1 && fail "vera sync -V was accepted (removed in v2.0.0)"
 [ $? -eq 1 ] || fail "vera sync -V did not exit 1"
-./bin/vera-unmount -l >/dev/null 2>&1 && fail "vera-unmount -l was accepted (removed in v2.0.0)"
-[ $? -eq 1 ] || fail "vera-unmount -l did not exit 1"
+"$VERA" sync -A >/dev/null 2>&1 && fail "vera sync -A was accepted (unknown option since v3.0.0)"
+[ $? -eq 1 ] || fail "vera sync -A did not exit 1"
+"$VERA" unmount -l >/dev/null 2>&1 && fail "vera unmount -l was accepted (removed in v2.0.0)"
+[ $? -eq 1 ] || fail "vera unmount -l did not exit 1"
 
 if [ "$FAILED" -ne 0 ]; then
   exit 1
 fi
-echo "Test passed: vera dispatcher and shims behave as specified."
+echo "Test passed: vera dispatcher behaves as specified; no vera-* shims."

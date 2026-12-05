@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [v3.0.1] - 2026-12-05
+
+### Fixed
+- `vera selftest` passes again. Since v3.0.0 its synthetic `-d` sync had no state vault, so `vera sync` refused it and the check reported 5 failures. It now runs against a stand-in vault and also checks that the sync's Unison state lands in the vault and not in the plaintext Unison directory. `vera selftest --full` passes `--plain-peer` for its sync of a container into a plain SSD directory.
+- Two `vera diag sync` findings about unison-dir drift told you to run `vera-sync`, which v3.0.0 removed; they now name `vera sync`.
+
+## [v3.0.0] - 2026-12-05
+
+### Added
+- Added `vera sync --plain-peer <name>` (also `--plain-peer=<name>`, repeatable): consent to sync `<name>` with a plain directory on the other side, the remote host or the SSD. It is required to sync a local container into a plain directory, and the directory is created if it is missing; on a name that is plain on this side it only asserts what the other side is. It marks a name already in the run; an unknown name exits 1 before any sync. vera checks the claim, and a symlink at the other side's path is skipped as `skipped: peer not plain`.
+- Added `vera sync --allow-unvaulted-peer`: in remote mode, a plain directory on the remote whose machine has no state vault keeps its Unison state in the remote's plaintext Unison directory, with one warning per run. Without it such a name is refused, and every such refusal names the flag, for a `-d` plain directory and a `--plain-peer` name alike. A mounted remote vault is still used when there is one. It is never inferred from whether the remote seems to run VeraCrypt.
+- Added `vera sync --addversionno` (long-only, takes no value): passes `-addversionno` to Unison, so the remote runs its version-numbered `unison-<version>` binary; a fallback when the two sides' Unison versions differ. Remote mode only: without `-r` it exits 1.
+
+### Breaking
+- Removed the six `vera-*` compatibility commands that have routed to `vera <subcommand>` since v2.0.0. `vera <subcommand>` is now the only way to run vera. Replace each in scripts and shell aliases before upgrading: `vera-create` -> `vera create`, `vera-mount` -> `vera mount`, `vera-unmount` -> `vera unmount`, `vera-sync` -> `vera sync`, `vera-diag` -> `vera diag`, `vera-selftest` -> `vera selftest`. Flags and arguments are unchanged. The Homebrew formula now installs `vera` alone.
+- `vera sync` now refuses any side whose Unison state is not in encrypted storage, on this machine or the far one, instead of falling back to the plaintext Unison directory with a warning. A container with no state directory, a plain (`-d`) side on a machine with no state vault (`vera create --vault`), or a vault with no state directory is reported as `refused: no state directory` / `refused: no state vault`, naming the machine and the command that fixes it.
+- A side whose archives are still in the plaintext Unison directory is refused as `refused: needs migration (<sides>)`, naming every lagging side at once, rather than warned about and offered a skip; run `vera migrate-state` on the named machines. `-F` does not bypass the refusal.
+- `vera sync` now skips syncing a local container into a plain directory unless the name has `--plain-peer <name>` (`skipped: container to plain needs --plain-peer`). This applies in both `-r` and SSD mode. In v2.4.0 a `-d` container-to-plain sync only warned and then ran; add `--plain-peer <name>` to keep it.
+- Removed `vera sync -X`; passing it exits 1 and names `--plain-peer`. A remote without VeraCrypt no longer needs a flag (see Changed). Name each plain directory on the remote with `--plain-peer <name>` instead: a name that is a symlink there (a container mount point, mounted or not) is skipped as `skipped: peer not plain`. In v2.4.x `-X` switched off the remote mount and symlink checks for every name in the run at once. If the remote has no state vault, add `--allow-unvaulted-peer` to keep its side's Unison state in plaintext there; whether `veracrypt` is found over ssh (a probe that sees only the non-interactive PATH) never decides that.
+- `vera sync` now refuses a flag that does not apply in the current mode instead of ignoring it: `-a`, `--addversionno` and `--allow-unvaulted-peer` without `-r`, and an `SSD_NAME` argument with `-r` (v2.4.x warned and ignored it), exit 1 before any sync. An unknown long option is a usage error.
+- Replaced `-D` and `-E` with long-only `--debug` (print each command, then run it) and `--dry-run` (print each command, run nothing) on `vera create`, `vera mount`, `vera unmount`, `vera migrate-state` and `vera sync`. Giving both is an error, and neither takes a value. `-D` and `-E` now exit 1 and name the replacement; update scripts and aliases (`-D` -> `--debug`, `-E` -> `--dry-run`). There is no short form. `vera migrate-state --dry-run` keeps its existing meaning (print the plan, change nothing) and is now also the replacement for its `-E`.
+
+### Changed
+- `vera sync` now keeps its record of each successful sync inside the encryption, beside the Unison state that side used: `<mount>/<name>/.unison/vera-last-sync/<name>.<key>` for a container, or the state vault's `.unison/vera-last-sync/` for a plain directory synced with `-d`. There is one record per sync target (`<key>` is derived from the target, which is spelled out in full inside the file), so a container that alternates between an SSD and another machine keeps a record for each, and no longer prints "Sync target ... differs from the last recorded sync" on every switch. The local-root and Unison-version comparisons are now made against the record for the same target. A side still on its plaintext Unison directory gets no record. Only the machine that starts the sync writes one.
+- `vera sync` and `vera diag sync` no longer read or write `~/.vera-sync`, which named every container and the machines it synced with in plaintext. Existing records there are not migrated: the first sync of each pairing after upgrading reports itself as a first sync, which changes nothing about what is synced. `vera clean` now lists `~/.vera-sync` as dead residue and deletes it with the rest after the usual confirmation, and it is no longer named in the Time Machine report.
+- `vera diag sync -r <host>` compares the record for that machine; without `-r` it compares the most recent record and lists the container's other recorded targets. `vera diag sync --all` finds names from the records in mounted containers and the state vault. On a machine that only receives syncs there is no record, as before, and only the comparisons are skipped.
+- `vera sync` no longer uses its sync record to decide whether a pairing is a first sync, on either side; only whether an archive anywhere names the container counts. A new pairing for a container that has synced elsewhere before now goes ahead into the state directories.
+- `vera diag sync` reports that `vera sync` refuses an un-migrated side until `vera migrate-state` runs, and reports a container or vault with no state directory.
+- In remote mode, `vera sync` no longer aborts when `veracrypt` is not found on the remote. It prints one info line and treats the remote as having no containers mounted: each container is skipped as `skipped: remote unmounted`, and `-d` directories still sync. The remote's mounted volumes are fetched in every remote run, so if the remote's state vault is mounted, the remote's side of a plain name keeps its Unison state there instead of in plaintext `~/.unison`. An ssh failure is still fatal.
+
+### Upgrade notes
+- Before upgrading, run `vera migrate-state` (and `vera create --vault` where you sync `-d` directories) on every machine; a sync whose side has not been migrated stops running.
+
+
 ## [v2.4.1] - 2026-12-03
 
 ### Added

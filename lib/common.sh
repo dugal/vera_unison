@@ -76,6 +76,37 @@ run_cmd_with_optional_sudo() {
   fi
 }
 
+# The debug modes are long-only. --debug prints each command and runs
+# it (DEBUG_LEVEL=1); --dry-run prints each command and skips it
+# (DEBUG_LEVEL=2). Giving both is an error. $1 is the option as typed
+# (`--debug`, `--dry-run`, or either with `=value`, which is refused).
+set_debug_flag() {
+  case "$1" in
+    --debug=*|--dry-run=*)
+      error_msg "${1%%=*} takes no value."
+      exit 1 ;;
+  esac
+  if [ -n "${DEBUG_FLAG_GIVEN:-}" ] && [ "$DEBUG_FLAG_GIVEN" != "$1" ]; then
+    error_msg "--debug and --dry-run cannot be combined: --debug runs each command, --dry-run skips it."
+    exit 1
+  fi
+  DEBUG_FLAG_GIVEN="$1"
+  case "$1" in
+    --debug)   DEBUG_LEVEL=1 ;;
+    --dry-run) DEBUG_LEVEL=2 ;;
+  esac
+}
+
+# -D and -E were removed in v3.0.0; refuse them naming the
+# replacement rather than reporting an unknown option. $1 is D or E.
+refuse_removed_debug_flag() {
+  case "$1" in
+    D) error_msg "-D was removed in v3.0.0: use --debug." ;;
+    E) error_msg "-E was removed in v3.0.0: use --dry-run." ;;
+  esac
+  exit 1
+}
+
 # resolve a non-interactive password source for create/mount, printed
 # on stdout (captured by the caller into a variable -- never echoed to the
 # terminal, never placed on a command line). Precedence:
@@ -84,7 +115,7 @@ run_cmd_with_optional_sudo() {
 # When neither is active, prints nothing and the caller leaves veracrypt to
 # prompt interactively (the default, unchanged behavior). The password is
 # forwarded to veracrypt via its `--stdin` flag, so it stays out of `ps` and
-# out of the `-D`/`-E` debug echo (which prints the command string only).
+# out of the `--debug`/`--dry-run` echo (which prints the command string only).
 read_noninteractive_password() {
   local use_stdin="$1"
   local _pw=""
@@ -328,49 +359,84 @@ canonical_ssh_url() {
   '
 }
 
-# Cached canonical tuple.
+# Sync records (Rule 7, relocated into encrypted storage in v3.0.0).
 #
-# After each successful sync of a directory, vera-sync records the canonical
-# inputs and the observed archive hash(es) to ~/.vera-sync/last-sync.<dir>.
-# The cache is diagnostic-only -- an observational log of "what hash did
-# unison produce on the last successful sync?" -- not a gating signal. On
-# the next invocation, the cached tuple drives canonicalization-diff messages
-# (info-only; "X -> Y" when any canonical input has changed) and is read by
-# `vera-diag sync` to compare cache against on-disk state on demand. Archive
-# presence itself is unison's concern, not vera-sync's.
+# After each successful sync the initiator records the canonical inputs and
+# the observed archive hash(es), one file per sync target, beside the unison
+# state that side used:
+#
+#   <unison_dir>/vera-last-sync/<name>.<key>
+#
+# where <unison_dir> is the container's state directory, or the state vault's
+# for a plain (-d) name, and <key> is sync_record_key of the far side's
+# canonical spec. A side still on the plaintext default unison directory gets
+# no record: nothing vera writes about a container sits outside encryption.
+# The record is diagnostic-only (spec.md "Cached canonical tuple", decision
+# 2026-12-03): it drives canonicalization-diff messages and `vera diag sync`,
+# and nothing gates on it. Only the initiator writes one.
 #
 # archive_hash values come from `ls -t <unison_dir>/ar*` after the successful
 # sync (via find_unison_dir per side), not from reimplementing unison's hash.
+SYNC_RECORD_SUBDIR="vera-last-sync"
 
-# Path to the cache file for a given dir. Honors XDG-ish layout under $HOME.
+# The pre-v3.0.0 record, one per container name in plaintext $HOME. Nothing
+# writes it any more; `vera clean` removes ~/.vera-sync as dead residue.
 vera_sync_cache_file() {
   local dir_name="$1"
   echo "$HOME/.vera-sync/last-sync.$dir_name"
 }
 
-# Read a single field from a cached tuple. Empty on missing field/file.
-get_cached_field() {
-  local dir_name="$1"
-  local field="$2"
-  local cache_file
-  cache_file=$(vera_sync_cache_file "$dir_name")
-  [ -f "$cache_file" ] || return 0
-  awk -F= -v key="$field" '$1 == key { sub(/^[^=]+=/, ""); print; exit }' "$cache_file"
+# Filesystem-safe key for a far side's canonical spec: the first 16 hex of
+# its sha256. The readable spec is in the record's content.
+sync_record_key() {
+  printf '%s' "$1" | shasum -a 256 | cut -c1-16
 }
 
-# Write the cached tuple. local_archive_hash/remote_archive_hash may be empty
-# (e.g., local SSD mode has no separate remote).
-write_cached_tuple() {
-  local dir_name="$1"
-  local canonical_local="$2"
-  local canonical_remote="$3"
-  local unison_ver="$4"
-  local local_hash="$5"
-  local remote_hash="$6"
-  local cache_dir="$HOME/.vera-sync"
-  mkdir -p "$cache_dir" 2>/dev/null || return 1
-  local cache_file
-  cache_file=$(vera_sync_cache_file "$dir_name")
+# Path of the record for <name> synced against <remote_spec>, under
+# <unison_dir>.
+sync_record_file() {
+  local unison_dir="$1" name="$2" remote_spec="$3"
+  echo "$unison_dir/$SYNC_RECORD_SUBDIR/$name.$(sync_record_key "$remote_spec")"
+}
+
+# Every record for <name> under <unison_dir>, one path per line. A name may
+# contain dots, so match on the fixed-width key rather than the first dot.
+sync_record_files() {
+  local unison_dir="$1" name="$2" f
+  for f in "$unison_dir/$SYNC_RECORD_SUBDIR/$name".*; do
+    [ -f "$f" ] || continue
+    [[ "${f#"$unison_dir/$SYNC_RECORD_SUBDIR/$name."}" =~ ^[0-9a-f]{16}$ ]] || continue
+    printf '%s\n' "$f"
+  done
+}
+
+# Every name with a record under <unison_dir>, one per line.
+sync_record_names() {
+  local unison_dir="$1" f b
+  for f in "$unison_dir/$SYNC_RECORD_SUBDIR"/*; do
+    [ -f "$f" ] || continue
+    b=$(basename "$f")
+    [[ "$b" =~ ^(.+)\.[0-9a-f]{16}$ ]] || continue
+    printf '%s\n' "${BASH_REMATCH[1]}"
+  done
+}
+
+# Read a single field from a record file. Empty on missing field/file.
+get_record_field() {
+  local file="$1" field="$2"
+  [ -f "$file" ] || return 0
+  awk -F= -v key="$field" '$1 == key { sub(/^[^=]+=/, ""); print; exit }' "$file"
+}
+
+# Write a record. local_hash/remote_hash may be empty (an SSD pair has no
+# separate remote). Never creates <unison_dir> itself: it is the state
+# directory `vera mount` made, and a missing one means the container went
+# away mid-run.
+write_sync_record() {
+  local unison_dir="$1" dir_name="$2" canonical_local="$3" canonical_remote="$4"
+  local unison_ver="$5" local_hash="$6" remote_hash="$7"
+  [ -d "$unison_dir" ] || return 1
+  mkdir -p "$unison_dir/$SYNC_RECORD_SUBDIR" 2>/dev/null || return 1
   {
     echo "canonical_local_root=$canonical_local"
     echo "canonical_remote_spec=$canonical_remote"
@@ -379,49 +445,21 @@ write_cached_tuple() {
     echo "local_archive_hash=$local_hash"
     echo "remote_archive_hash=$remote_hash"
     echo "last_success_timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  } > "$cache_file"
+  } > "$(sync_record_file "$unison_dir" "$dir_name" "$canonical_remote")"
 }
 
-# 0 if cached canonical_local_root and canonical_remote_spec match the
-# given values; 1 if any differ; 2 if no cached tuple. Used to decide
-# whether the cached archive_hash is still meaningful for the
-# archive-presence preflight.
-cached_tuple_matches() {
-  local dir_name="$1"
-  local new_local="$2"
-  local new_remote="$3"
-  local cache_file
-  cache_file=$(vera_sync_cache_file "$dir_name")
-  [ -f "$cache_file" ] || return 2
-  local old_local old_remote
-  old_local=$(get_cached_field "$dir_name" "canonical_local_root")
-  old_remote=$(get_cached_field "$dir_name" "canonical_remote_spec")
-  [ "$old_local" = "$new_local" ] && [ "$old_remote" = "$new_remote" ]
-}
-
-# Echo each canonicalization change as a one-line info message. No-op if
-# no cached tuple exists for the dir.
+# Echo each canonicalization change since the pair's last sync as a one-line
+# info message. No-op when <record> does not exist. The record is per target,
+# so the far side never differs; the local root and unison version can.
 emit_canonicalization_diff() {
-  local dir_name="$1"
-  local new_local="$2"
-  local new_remote="$3"
-  local new_uver="$4"
-  local cache_file
-  cache_file=$(vera_sync_cache_file "$dir_name")
-  [ -f "$cache_file" ] || return 0
-  local last_ts old_local old_remote old_uver
-  last_ts=$(get_cached_field "$dir_name" "last_success_timestamp")
-  old_local=$(get_cached_field "$dir_name" "canonical_local_root")
-  old_remote=$(get_cached_field "$dir_name" "canonical_remote_spec")
-  old_uver=$(get_cached_field "$dir_name" "unison_version")
+  local record="$1" dir_name="$2" new_local="$3" new_uver="$4"
+  [ -f "$record" ] || return 0
+  local last_ts old_local old_uver
+  last_ts=$(get_record_field "$record" "last_success_timestamp")
+  old_local=$(get_record_field "$record" "canonical_local_root")
+  old_uver=$(get_record_field "$record" "unison_version")
   if [ "$old_local" != "$new_local" ]; then
     info_msg "Canonicalized local '$dir_name': $old_local -> $new_local (changed since last sync $last_ts)"
-  fi
-  # The record holds one target per container, so a container that
-  # alternates between an SSD and a remote peer differs here on every switch.
-  # Say so, rather than reading as if this sync involved the old target.
-  if [ "$old_remote" != "$new_remote" ]; then
-    info_msg "Sync target for '$dir_name' differs from the last recorded sync ($last_ts): was $old_remote, now $new_remote. Only the most recent target is recorded, so this also appears whenever '$dir_name' alternates between targets."
   fi
   if [ -n "$old_uver" ] && [ "$old_uver" != "$new_uver" ]; then
     info_msg "Canonicalized unison version '$dir_name': $old_uver -> $new_uver (changed since last sync $last_ts)"
@@ -1108,63 +1146,63 @@ legacy_archive_names_root() {
 }
 
 # Per-side placement rule for THIS node (introduced in v2.2.0, reworked in v2.3.0, Stage
-# B): a container's unison state is relocated when its internal-sibling
-# state directory exists and either holds an ar*, or the pair has no sync on
-# record (first sync: relocated by construction), or ~/.unison holds nothing
-# to fall back to. An empty state directory with a prior sync and archives
-# still in ~/.unison is NOT relocated: `vera mount` creates the directory for
-# every container, so its existence alone no longer signals a migration.
+# B, decided from archive CONTENTS only since v3.0.0): a container's unison
+# state is relocated when its internal-sibling state directory exists and
+# either holds an ar*, or no ar* in the default unison directory names this
+# container's root (a first sync: relocated by construction). An empty state
+# directory with such a legacy ar* is NOT relocated -- the container has
+# synced from here before and its archive has not moved yet. `vera mount`
+# creates the directory for every container, so its existence alone never
+# signals a migration.
 #
-# "No sync on record" is not trusted on the cached tuple alone. A record
-# goes missing in ordinary ways -- ~/.vera-sync deleted or not restored, a
-# container last synced before v1.2.0 wrote records, a hub that has only
-# ever responded for it -- and with B1's always-present state directory a
-# missing record would send an un-migrated container to an EMPTY archive set,
-# which resurrects deletions. So a legacy ar* whose header names this
-# container's root also counts as a prior sync, and keeps the side on the
-# legacy directory.
+# The last-sync record (~/.vera-sync) is deliberately not consulted
+# (docs/spec.md Decision 2026-12-03). It is per name and holds only the
+# latest target, so under the lock close it would refuse the first sync of a
+# NEW pairing for a container that has synced elsewhere before; and its
+# absence proves nothing (deleted, never restored, a node that only
+# responds). The archives themselves are the only evidence of a prior sync.
 #
-# One rule, shared by `vera sync` (which acts on it) and `vera diag sync`
-# (which reports it), so Stage C's "relocated everywhere" evidence means what
-# the sync does. Caller must have established that <name> is a container
-# symlink. Returns 0 when relocated.
+# One rule, shared by `vera sync` (which acts on it -- since v3.0.0 by
+# refusing anything but 0) and `vera diag sync` (which reports it). Caller
+# must have established that <name> is a container symlink. Returns:
+#   0  relocated (or a first sync)
+#   1  lagging: an ar* naming this container is still in the default dir
+#   2  no state directory
 container_state_relocated() {
   local name="$1" home="${2:-$HOME}" state_dir
   state_dir=$(container_state_dir "$name" "$home")
-  [ -d "$state_dir" ] || return 1
+  [ -d "$state_dir" ] || return 2
   [ "$(archive_count "$state_dir")" -gt 0 ] && return 0
   legacy_archive_names_container "$name" "$home" && return 1
-  if [ "$(archive_count "$(find_unison_dir)")" -gt 0 ] \
-     && [ -f "$(vera_sync_cache_file "$name")" ]; then
-    return 1
-  fi
   return 0
 }
 
 # Remote half of the same rule, from a remote_state_probe reply
 # ("<exists> <state_ar> <legacy_ar> [<migrating> [<legacy_mine>]]"): the peer
-# is relocated when its state directory holds an ar*, or on a first sync.
-# Returns 0 when relocated, 1 when not, 2 when the reply is unreadable, 3 when
-# the peer has an interrupted `vera migrate-state` (its staging directory
-# exists), so its state directory may hold only part of a pair.
+# is relocated when its state directory holds an ar*, or when it exists and
+# no legacy ar* names the peer's own root for this container (field 5): a
+# first sync, relocated by construction. Returns 0 when relocated, 1 when
+# lagging (field 5 set), 2 when the reply is unreadable, 3 when the peer has
+# an interrupted `vera migrate-state` (its staging directory exists), so its
+# state directory may hold only part of a pair, and 4 when the peer has no
+# state directory at all -- since v3.0.0 unison creating it there is the
+# failure, not the fix.
 #
-# "First sync" is decided as on the local side: the cached tuple's absence is
-# not enough when the peer's legacy directory holds an ar* whose header names
-# the peer's own root for this container (field 5) -- the record is ours, not
-# the peer's, and dictating an empty state directory to a peer with a prior
-# archive resurrects deletions. A reply without field 4 reads as not
-# migrating; without field 5, as no legacy archive of this container (the
-# probe shapes before each field existed).
+# Archive contents only, as on the local side: the record is ours, not the
+# peer's, and is not consulted (docs/spec.md Decision 2026-12-03). <name> is
+# kept for the callers' symmetry with container_state_relocated. A reply
+# without field 4 reads as not migrating; without field 5, as no legacy
+# archive of this container (the probe shapes before each field existed).
 peer_state_relocated() {
-  local name="$1" probe="$2" ex sc lc mp lm
+  local probe="$2" ex sc lc mp lm
   read -r ex sc lc mp lm <<< "$probe"
   [[ "${ex:-}" =~ ^[01]$ && "${sc:-}" =~ ^[0-9]+$ && "${lc:-}" =~ ^[0-9]+$ ]] || return 2
   [[ "${mp:-0}" =~ ^[01]$ && "${lm:-0}" =~ ^[01]$ ]] || return 2
   [ "${mp:-0}" -eq 1 ] && return 3
   [ "$sc" -gt 0 ] && return 0
+  [ "$ex" -eq 0 ] && return 4
   [ "${lm:-0}" -eq 1 ] && return 1
-  [ -f "$(vera_sync_cache_file "$name")" ] || return 0
-  return 1
+  return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -1233,7 +1271,7 @@ archive_header_roots() {
 # is what unison records). The archive's own root, not either synchronizing
 # root: the peer's archive for a pair always names the peer's side as its
 # own. This is the peer-side half of "a missing cached tuple is not proof of
-# a first sync" (see container_state_relocated).
+# a first sync" (see peer_state_relocated).
 #
 # All facts in one connection because the responder-side guard needs them
 # together and ssh latency dominates. The legacy cascade here deliberately does

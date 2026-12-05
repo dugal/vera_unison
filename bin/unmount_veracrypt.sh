@@ -7,11 +7,11 @@
 #
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} [-i] [-n] [-D|-E] [-h] [SSD_NAME]"
+  echo "Usage: ${VERA_PROG:-$0} [-i] [-n] [--debug|--dry-run] [-h] [SSD_NAME]"
   echo "  -i   Interactive (prompt before unmounting each container)"
   echo "  -n   No eject"
-  echo "  -D   Debug level 1 (print+run)"
-  echo "  -E   Debug level 2 (print+skip)"
+  echo "  --debug    Print each command, then run it"
+  echo "  --dry-run  Print each command, do not run it (not with --debug)"
   echo "  -h   Show this help and exit"
   echo "  [SSD_NAME]  Name of SSD at /Volumes/<SSD_NAME>. If omitted, uses"
   echo "              \$HOME as base directory (localhost mode, no ejection)."
@@ -38,11 +38,22 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.4.1"
+VERSION="v3.0.1"
 
 INTERACTIVE=false
 NOEJECT=false
 DEBUG_LEVEL=0
+
+# Strip the long-only --debug / --dry-run before getopts (short
+# options only).
+_args=()
+for _a in "$@"; do
+  case "$_a" in
+    --debug|--debug=*|--dry-run|--dry-run=*) set_debug_flag "$_a" ;;
+    *) _args+=("$_a") ;;
+  esac
+done
+set -- ${_args+"${_args[@]}"}
 
 [[ "${1:-}" == "--version" ]] && { echo "$VERSION"; exit 0; }
 [[ "${1:-}" == "--help" ]] && { usage; exit 0; }
@@ -51,8 +62,7 @@ while getopts "hinDE" opt; do
     h) usage; exit 0 ;;
     i) INTERACTIVE=true ;;
     n) NOEJECT=true ;;
-    D) DEBUG_LEVEL=1 ;;
-    E) DEBUG_LEVEL=2 ;;
+    D|E) refuse_removed_debug_flag "$opt" ;;
     *) usage >&2; exit 1 ;;
   esac
 done

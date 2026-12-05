@@ -9,6 +9,7 @@
 # COVERS: sync.additional-dirs
 # COVERS: sync.state-migration
 # COVERS: diag.sync-subcommand
+# COVERS: safety.no-plaintext-state-fallback
 #
 # The vault is a small container named `vera-state` whose state directory
 # holds the unison state of every side with no container of its own: pure
@@ -22,7 +23,7 @@
 #   - `vera diag sync` reports `vault`
 #
 # Synthetic $HOME (canonical, pwd -P) with PATH-injected dscl / veracrypt /
-# sudo / ssh / unison mocks, -E (print, do not execute) for sync, synthetic
+# sudo / ssh / unison mocks, --dry-run (print, do not execute) for sync, synthetic
 # archive headers for migrate-state. No real containers, network or sudo.
 # The ssh mock matches command strings and never evaluates them: it proves
 # what is asked and what -servercmd is sent, not that a live responder honors
@@ -121,7 +122,7 @@ printf '%s\n' "--- \$cmd" >> "$SSH_LOG"
 case "\$cmd" in
   *"vk=other"*)
     echo "\${MOCK_KIND:-dir} \${MOCK_VAULT:-none} \${MOCK_VEX:-1} \${MOCK_VMP:-0} \${MOCK_VLM:-0}"; exit 0 ;;
-  *"command -v veracrypt"*) exit 0 ;;
+  *"command -v veracrypt"*) [ "\${MOCK_NO_VC:-0}" = 1 ] && exit 1; exit 0 ;;
   *"veracrypt --text --list"*)
     for n in \${MOCK_PEER_MOUNTED:-}; do echo "1 /home/peer/volume/\$n 1G /home/peer/mount/\$n"; done
     if [ "\${MOCK_VAULT:-none}" = link ] && [ "\${MOCK_VAULT_UNLISTED:-0}" != 1 ]; then
@@ -155,7 +156,7 @@ list_box()   { echo "2: $H/volume/box.hc /dev/disk9 $H/mount/box"; }
 setup() {
   rm -rf "$H" "$VOLS"
   : > "$VC_LOG"
-  mkdir -p "$H/.unison" "$H/.vera-sync" "$H/volume" "$H/home" \
+  mkdir -p "$H/.unison" "$H/volume" "$H/home" \
            "$H/mount/vera-state/vera-state" "$VSTATE" "$BOXROOT" "$BOXSTATE"
   : > "$H/volume/vera-state"
   : > "$H/volume/box.hc"
@@ -258,14 +259,14 @@ fi
 # 3. Never a repo: not discovered, -d refused, -c refused.
 #############################################################################
 setup
-o=$(run_sync -E -r user@peer -a)
+o=$(run_sync --dry-run -r user@peer -a)
 if ! grep -qF "Discovered VeraCrypt container(s): vera-state" <<< "$o" \
    && [ -z "$(unison_lines "$o" vera-state)" ]; then
   pass "sync: the mounted vault is not discovered as a container"
 else
   fail "vault discovered as a repo: $o"
 fi
-o=$(run_sync -E -r user@peer -d vera-state); rc=$?
+o=$(run_sync --dry-run -r user@peer -d vera-state); rc=$?
 if [ "$rc" -ne 0 ] && grep -qF "is the state vault" <<< "$o"; then
   pass "sync -d vera-state is refused"
 else
@@ -282,7 +283,7 @@ fi
 # 4. Placement, remote mode. Pure -d pair, both sides with a vault.
 #############################################################################
 setup
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home)
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home)
 hl=$(unison_lines "$o" home)
 if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ] && dictated_vault "$hl" \
    && summary_line "$o" home | grep -qE "^  dry-run  +home$" \
@@ -298,23 +299,33 @@ else
   fail "unexpected vault servercmd: $expected"
 fi
 
-# Peer without a vault: fallback there, warned once naming the host.
-o=$(MOCK_KIND=dir MOCK_VAULT=none run_sync -E -r user@peer -d home)
-hl=$(unison_lines "$o" home)
-if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ] && ! grep -qF -- "-servercmd" <<< "$hl" \
-   && grep -qF "user@peer has no state vault" <<< "$o"; then
-  pass "peer with no vault: not dictated, warning names the host"
+# Peer without a vault: REFUSED, naming the host and the verb.
+o=$(MOCK_KIND=dir MOCK_VAULT=none run_sync --dry-run -r user@peer -d home); rc=$?
+if [ -z "$(unison_lines "$o" home)" ] && [ "$rc" -ne 0 ] \
+   && summary_line "$o" home | grep -qF "refused: no state vault on user@peer" \
+   && grep -qF "user@peer has no state vault" <<< "$o" \
+   && grep -qF "vera create --vault" <<< "$o"; then
+  pass "peer with no vault: refused, naming the host and 'vera create --vault'"
 else
-  fail "peer with no vault: $hl"; echo "$o"
+  fail "peer with no vault (rc=$rc): $(summary_line "$o" home)"; echo "$o"
 fi
-# Peer vault, but its legacy dir still names its root: not migrated there.
-o=$(MOCK_KIND=dir MOCK_VAULT=link MOCK_VLM=1 run_sync -E -r user@peer -d home)
-hl=$(unison_lines "$o" home)
-if ! grep -qF -- "-servercmd" <<< "$hl" \
-   && summary_line "$o" home | grep -qF "(needs migration: user@peer)"; then
-  pass "peer vault with a legacy archive of the root: peer lags, not dictated"
+# Peer vault mounted but without a state directory: refused, naming the host.
+o=$(MOCK_KIND=dir MOCK_VAULT=link MOCK_VEX=0 run_sync --dry-run -r user@peer -d home)
+if [ -z "$(unison_lines "$o" home)" ] \
+   && summary_line "$o" home | grep -qF "refused: no state directory on user@peer" \
+   && grep -qF "On user@peer, run 'vera migrate-state'" <<< "$o"; then
+  pass "peer vault with no state dir: refused, naming the host and 'vera migrate-state'"
 else
-  fail "peer lagging: $hl / $(summary_line "$o" home)"
+  fail "peer vault no state dir: $(summary_line "$o" home)"; echo "$o"
+fi
+# Peer vault, but its legacy dir still names its root: the peer lags, refused.
+o=$(MOCK_KIND=dir MOCK_VAULT=link MOCK_VLM=1 run_sync --dry-run -r user@peer -d home); rc=$?
+if [ -z "$(unison_lines "$o" home)" ] && [ "$rc" -ne 0 ] \
+   && summary_line "$o" home | grep -qF "refused: needs migration (user@peer)" \
+   && grep -qF "vera migrate-state" <<< "$o"; then
+  pass "peer vault with a legacy archive of the root: peer lags, refused naming 'vera migrate-state'"
+else
+  fail "peer lagging: $(summary_line "$o" home)"
 fi
 # Skips: peer vault dangling, unlisted, mid-migration; failed probe.
 for c in "MOCK_VAULT=dangling|skipped: remote state vault not mounted" \
@@ -323,7 +334,7 @@ for c in "MOCK_VAULT=dangling|skipped: remote state vault not mounted" \
          "MOCK_KIND=bogus|skipped: remote state probe failed"; do
   envs="${c%%|*}"; want="${c#*|}"
   # shellcheck disable=SC2086
-  o=$(env MOCK_KIND=dir $envs bash -c "$(declare -f run_sync run_bin); SSH_LOG='$SSH_LOG' BIN='$BIN' H='$H' VOLS='$VOLS' PROJECT_ROOT='$PROJECT_ROOT' run_sync -E -r user@peer -d home")
+  o=$(env MOCK_KIND=dir $envs bash -c "$(declare -f run_sync run_bin); SSH_LOG='$SSH_LOG' BIN='$BIN' H='$H' VOLS='$VOLS' PROJECT_ROOT='$PROJECT_ROOT' run_sync --dry-run -r user@peer -d home")
   if summary_line "$o" home | grep -qF "$want" && [ -z "$(unison_lines "$o" home)" ]; then
     pass "peer ($envs): $want"
   else
@@ -336,7 +347,7 @@ done
 #############################################################################
 # Plain here (vault), container there (relocated).
 o=$(MOCK_PEER_MOUNTED=home MOCK_KIND=link MOCK_VAULT=link MOCK_SSH_REPLY="1 1 0 0 0" \
-    run_sync -E -r user@peer -d home)
+    run_sync --dry-run -r user@peer -d home)
 hl=$(unison_lines "$o" home)
 if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ] && grep -qF "home/../.unison" <<< "${hl#*-servercmd}" \
    && ! grep -qF "vera-state" <<< "${hl#*-servercmd}"; then
@@ -344,8 +355,9 @@ if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ] && grep -qF "home/../.unison" <
 else
   fail "hybrid P-C: $hl"
 fi
-# Container here (-d box, relocated), plain there (vault).
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d box)
+# Container here (-d box, relocated), plain there (vault). Container to plain
+# needs --plain-peer box since v3.0.0.
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d box --plain-peer box)
 bl=$(unison_lines "$o" box)
 if [ "$(unison_dir_of "$bl")" = "$BOX_EXPR" ] && dictated_vault "$bl"; then
   pass "hybrid C(here)-P(peer) (R3): this side in the container, the peer in its vault"
@@ -358,16 +370,34 @@ fi
 #############################################################################
 setup; no_vault
 mkdir -p "$H/home2"
-o=$(MOCK_KIND=dir run_sync -E -r user@peer -d home -d home2)
-hl=$(unison_lines "$o" home)
-if [ "$(unison_dir_of "$hl")" = "$H/.unison" ] \
-   && [ "$(grep -cF "This node has no state vault" <<< "$o")" -eq 1 ]; then
-  pass "no vault here: plaintext default dir, warned once per run"
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home -d home2); rc=$?
+if [ -z "$(unison_lines "$o" home)" ] && [ -z "$(unison_lines "$o" home2)" ] && [ "$rc" -ne 0 ] \
+   && summary_line "$o" home | grep -qF "refused: no state vault" \
+   && summary_line "$o" home2 | grep -qF "refused: no state vault" \
+   && grep -qF "vera create --vault" <<< "$o"; then
+  pass "no vault here: every plain side refused, naming 'vera create --vault'"
 else
-  fail "no local vault: $hl"; echo "$o"
+  fail "no local vault (rc=$rc): $(summary_line "$o" home)"; echo "$o"
+fi
+# No local bypass: --allow-unvaulted-peer covers the remote half only.
+o=$(run_sync --dry-run -r user@peer -d home --allow-unvaulted-peer)
+if [ -z "$(unison_lines "$o" home)" ] && summary_line "$o" home | grep -qF "refused: no state vault"; then
+  pass "no vault here, --allow-unvaulted-peer: still refused (no local bypass)"
+else
+  fail "no local vault under --allow-unvaulted-peer: $(summary_line "$o" home)"
+fi
+# Vault mounted, no state directory: refused, naming migrate-state.
+setup; rm -rf "$VSTATE"
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home)
+if [ -z "$(unison_lines "$o" home)" ] \
+   && summary_line "$o" home | grep -qF "refused: no state directory" \
+   && grep -qF "vera migrate-state" <<< "$o"; then
+  pass "vault with no state dir here: refused, naming 'vera migrate-state'"
+else
+  fail "local vault no state dir: $(summary_line "$o" home)"; echo "$o"
 fi
 setup; vault_unmounted
-o=$(MOCK_KIND=dir run_sync -E -r user@peer -d home)
+o=$(MOCK_KIND=dir run_sync --dry-run -r user@peer -d home)
 if summary_line "$o" home | grep -qF "skipped: state vault not mounted" \
    && [ -z "$(unison_lines "$o" home)" ]; then
   pass "vault exists but is not mounted: skipped, never an empty archive set"
@@ -376,31 +406,51 @@ else
 fi
 setup
 make_ar "$H/.unison/ar2222home" "$HOSTN" "$H/home" "$HOSTN" "$H/home" "peer" "/Users/test/x/home"
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home)
-hl=$(unison_lines "$o" home)
-if [ "$(unison_dir_of "$hl")" = "$H/.unison" ] \
-   && summary_line "$o" home | grep -qF "(needs migration: local)"; then
-  pass "legacy archive names this root: default dir, reported as needing migration"
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home); rc=$?
+if [ -z "$(unison_lines "$o" home)" ] && [ "$rc" -ne 0 ] \
+   && summary_line "$o" home | grep -qF "refused: needs migration (local)" \
+   && grep -qF "vera migrate-state" <<< "$o"; then
+  pass "legacy archive names this root: refused, naming 'vera migrate-state'"
 else
-  fail "local lagging: $hl / $(summary_line "$o" home)"
+  fail "local lagging: $(summary_line "$o" home)"
 fi
 setup
 mkdir -p "$VSTATE/.migrate-staging"
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home)
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home)
 if summary_line "$o" home | grep -qF "skipped: migration in progress"; then
   pass "interrupted migration into the vault: plain repos skipped"
 else
   fail "vault staging not skipped: $o"
 fi
-# -X: nothing probed or dictated; this side still follows its own rule.
+# --plain-peer home. This side still follows its own rule;
+# the peer is probed as a plain peer. A peer with no vault keeps plaintext
+# state only under the explicit --allow-unvaulted-peer: nothing
+# dictated. Without it a peer with no vault is refused, veracrypt or not
+# (test_peer_plain.sh 5).
 setup
-o=$(run_sync -E -X -r user@peer -d home)
+o=$(MOCK_NO_VC=1 run_sync --dry-run -r user@peer -d home --plain-peer home --allow-unvaulted-peer)
 hl=$(unison_lines "$o" home)
 if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ] && ! grep -qF -- "-servercmd" <<< "$hl" \
-   && ! grep -qF "vk=other" "$SSH_LOG"; then
-  pass "-X: this side in its vault, the peer neither probed nor dictated"
+   && grep -qF "vk=other" "$SSH_LOG"; then
+  pass "--plain-peer, peer without veracrypt: this side in its vault, peer probed, nothing dictated"
 else
-  fail "-X: $hl"
+  fail "--plain-peer, no peer veracrypt: $hl"; echo "$o"
+fi
+o=$(run_sync --dry-run -r user@peer -d home --plain-peer home)
+if [ -z "$(unison_lines "$o" home)" ] \
+   && summary_line "$o" home | grep -qF "refused: no state vault on user@peer"; then
+  pass "--plain-peer, peer runs veracrypt but has no vault: refused (lock close)"
+else
+  fail "--plain-peer, veracrypt peer with no vault: $(summary_line "$o" home)"; echo "$o"
+fi
+# --plain-peer against a peer that runs veracrypt with its vault mounted
+# dictates the peer's vault, so a peer that ran migrate-state keeps its pair.
+o=$(MOCK_VAULT=link run_sync --dry-run -r user@peer -d home --plain-peer home)
+hl=$(unison_lines "$o" home)
+if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ] && dictated_vault "$hl"; then
+  pass "--plain-peer, peer vault mounted: the peer is dictated its vault (R5 closed)"
+else
+  fail "--plain-peer, peer vault mounted: $hl"; echo "$o"
 fi
 
 #############################################################################
@@ -408,18 +458,18 @@ fi
 #############################################################################
 setup
 mkdir -p "$VOLS/SSD/home"
-o=$(run_sync -E -d home SSD); hl=$(unison_lines "$o" home)
+o=$(run_sync --dry-run -d home SSD); hl=$(unison_lines "$o" home)
 if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ]; then
   pass "SSD plain pair, no legacy archive: in the vault"
 else
   fail "SSD plain pair: $hl"; echo "$o"
 fi
 make_ar "$H/.unison/ar3333ssd" "$HOSTN" "$VOLS/SSD/home" "$HOSTN" "$H/home" "$HOSTN" "$VOLS/SSD/home"
-o=$(run_sync -E -d home SSD); hl=$(unison_lines "$o" home)
-if [ "$(unison_dir_of "$hl")" = "$H/.unison" ]; then
-  pass "SSD plain pair, legacy archive names the SSD root: default dir (halves stay together)"
+o=$(run_sync --dry-run -d home SSD); hl=$(unison_lines "$o" home)
+if [ -z "$hl" ] && summary_line "$o" home | grep -qF "refused: needs migration (local)"; then
+  pass "SSD plain pair, legacy archive names the SSD root: refused (halves stay together)"
 else
-  fail "SSD legacy by the second root: $hl"
+  fail "SSD legacy by the second root: $hl / $(summary_line "$o" home)"
 fi
 
 #############################################################################
@@ -469,7 +519,7 @@ if grep -qF "peer syncs a plain pair with this node" <<< "$o" && grep -qF "v2.4.
 else
   fail "peer note missing: $o"
 fi
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home)
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home)
 d=$(unison_dir_of "$(unison_lines "$o" home)")
 if [ "$d" = "$VSTATE_EXPR" ] && [ -f "$VSTATE/arAAAAhome" ]; then
   pass "after migrate, sync uses the vault, which holds the pair's archive"
@@ -522,7 +572,7 @@ if [ -d "$VSTATE/.migrate-staging" ]; then
 else
   fail "no staging dir after an interrupted vault migration"
 fi
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home)
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home)
 if summary_line "$o" home | grep -qF "skipped: migration in progress"; then
   pass "sync skips plain repos while the vault migration is interrupted"
 else
@@ -567,10 +617,12 @@ chmod +x "$BIN/pgrep"
 run_clean() { run_bin clean_state.sh "$@"; }
 in_vault() { [ -f "$VSTATE/$1" ] && [ ! -e "$H/.unison/$1" ]; }
 
-# Before clean: home's archive is in the default dir, so sync places it there.
+# Before clean: home's archive is in the default dir, so sync refuses it as
+# lagging -- clean is what moves it.
 mig_setup
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home); hl=$(unison_lines "$o" home)
-[ "$(unison_dir_of "$hl")" = "$H/.unison" ] || fail "clean precondition: home not legacy: $hl"
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home)
+summary_line "$o" home | grep -qF "refused: needs migration (local)" \
+  || fail "clean precondition: home not lagging: $(summary_line "$o" home)"
 
 before=$(ls "$H/.unison")
 o=$(run_clean --dry-run); rc=$?
@@ -598,7 +650,7 @@ if [ -f "$H/.unison/arDDDDbox" ] && [ ! -e "$VSTATE/arDDDDbox" ] \
 else
   fail "clean --yes touched the wrong archives: $(ls "$H/.unison")"
 fi
-o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync -E -r user@peer -d home); hl=$(unison_lines "$o" home)
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home); hl=$(unison_lines "$o" home)
 if [ "$(unison_dir_of "$hl")" = "$VSTATE_EXPR" ]; then
   pass "after clean, vera sync places home in the vault, where its archive now is"
 else

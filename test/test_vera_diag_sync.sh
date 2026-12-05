@@ -38,7 +38,7 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 
 H="$TEST_DIR/home"
 BIN="$TEST_DIR/bin"
-mkdir -p "$H/.unison" "$BIN"   # no ~/.vera-sync at all: a pure responder
+mkdir -p "$H/.unison" "$BIN"   # no sync record anywhere: a pure responder
 
 # Containers as `vera mount` leaves them: symlink + an (empty) state dir.
 for n in migrated unmigrated fresh; do
@@ -58,6 +58,9 @@ write_ar "$H/mount/migrated/.unison/arMIGRATED" "$(root_of migrated)" "/Users/te
 # unmigrated: its archive is still in the default unison dir.
 write_ar "$H/.unison/arUNMIGRATED" "$(root_of unmigrated)" "/Users/test/unmigrated"
 # fresh: no archive anywhere.
+# nostate: mounted, but with no state directory at all (refused).
+mkdir -p "$H/mount/nostate/nostate"
+ln -s "$H/mount/nostate/nostate" "$H/nostate"
 
 cat > "$BIN/veracrypt" <<MOCK
 #!/usr/bin/env bash
@@ -66,6 +69,7 @@ case "\$*" in
     echo "1 /Users/test/volume/migrated 1G $H/mount/migrated"
     echo "2 /Users/test/volume/unmigrated 1G $H/mount/unmigrated"
     echo "3 /Users/test/volume/fresh 1G $H/mount/fresh"
+    echo "4 /Users/test/volume/nostate 1G $H/mount/nostate"
     ;;
 esac
 MOCK
@@ -84,7 +88,7 @@ local_section() { sed -n '/^Local archives:/,/^$/p' <<< "$1"; }
 #    report continues past it.
 out=$(run_diag migrated); rc=$?
 if [ "$rc" -eq 0 ] \
-   && grep -qF "no cached tuple on this node -- normal on a node that only responds" <<< "$out" \
+   && grep -qF "Sync record: none on this node -- normal on a node that only responds" <<< "$out" \
    && ! grep -qF "has not yet been synced" <<< "$out" \
    && grep -qF "Local archives:" <<< "$out" \
    && grep -qF "Findings:" <<< "$out"; then
@@ -109,7 +113,7 @@ fi
 # 3. A responder's un-migrated container reports not migrated with the
 #    migrate-state finding (decided from the archive header, not a record).
 out=$(run_diag unmigrated)
-if grep -qF "legacy (plaintext unison directory) -- not migrated; run 'vera migrate-state'" <<< "$(local_section "$out")" \
+if grep -qF "legacy (plaintext unison directory) -- not migrated; vera sync refuses this container until 'vera migrate-state' runs" <<< "$(local_section "$out")" \
    && grep -qF -- "- not migrated on this node" <<< "$out" \
    && grep -qF "arUNMIGRATED" <<< "$out" \
    && ! grep -qF "log gap" <<< "$out" \
@@ -143,17 +147,41 @@ else
 fi
 
 # 6. With a record present the cache comparisons still run (regression).
+#    The record lives beside the side's unison state, one per target;
+#    a pre-v3.0.0 ~/.vera-sync record is not read at all.
 mkdir -p "$H/.vera-sync"
-printf 'canonical_local_root=%s\nlocal_archive_hash=\n' "$H/unmigrated" \
-  > "$H/.vera-sync/last-sync.unmigrated"
-out=$(run_diag unmigrated)
-if grep -qF "canonical_local_root" <<< "$out" \
+printf 'canonical_local_root=%s\nlocal_archive_hash=LEGACY\n' "$H/migrated" \
+  > "$H/.vera-sync/last-sync.migrated"
+out=$(run_diag migrated)
+if grep -qF "Sync record: none on this node" <<< "$out" && ! grep -qF "LEGACY" <<< "$out"; then
+  pass "a legacy ~/.vera-sync record is ignored"
+else
+  fail "legacy ~/.vera-sync record was read"; echo "$out"
+fi
+rdir="$H/mount/migrated/.unison/vera-last-sync"
+mkdir -p "$rdir"
+key() { bash -c "source '$PROJECT_ROOT/lib/common.sh'; sync_record_key \"\$1\"" _ "$1"; }
+older="ssh://old.example:22/migrated"; newer="/Volumes/SSD/migrated"
+printf 'canonical_local_root=%s\ncanonical_remote_spec=%s\nlocal_archive_hash=\nlast_success_timestamp=2026-11-01T00:00:00Z\n' \
+  "$H/migrated" "$older" > "$rdir/migrated.$(key "$older")"
+printf 'canonical_local_root=%s\ncanonical_remote_spec=%s\nlocal_archive_hash=\nlast_success_timestamp=2026-12-01T00:00:00Z\n' \
+  "$H/migrated" "$newer" > "$rdir/migrated.$(key "$newer")"
+out=$(run_diag migrated)
+if grep -qF "Sync record ($H/migrated/../.unison/vera-last-sync/migrated.$(key "$newer")):" <<< "$out" \
    && grep -qF "log gap" <<< "$out" \
-   && ! grep -qF "no cached tuple" <<< "$out"; then
-  pass "record present: tuple printed and cache comparisons still run"
+   && grep -A1 -F "Other sync targets recorded for 'migrated':" <<< "$out" | grep -qF "$older" \
+   && ! grep -qF "Sync record: none" <<< "$out"; then
+  pass "record present: newest target compared, cache comparisons run, other targets listed"
 else
   fail "record-present path regressed"; echo "$out"
 fi
+out=$(run_diag --all)
+if grep -qF "== migrated ==" <<< "$out" && ! grep -qF "== unmigrated ==" <<< "$out"; then
+  pass "--all iterates names with a record in a mounted container"
+else
+  fail "--all did not discover in-container records"; echo "$out"
+fi
+rm -rf "$rdir" "$H/.vera-sync"
 
 # 7. Placement follows the root kind, as vera sync decides it. A `-d`
 #    symlink into a plain tree (cloud) and a symlink to a container that is
@@ -206,7 +234,7 @@ else
   fail "plain peer with a vault misreported"; echo "$out"
 fi
 out=$(MOCK_KIND=dir MOCK_VAULT=link MOCK_VLM=1 run_diag -r peer migrated)
-if grep -qF "plain directory not migrated; run 'vera migrate-state' on peer" <<< "$out"; then
+if grep -qF "plain directory not migrated; vera sync refuses this pair until 'vera migrate-state' runs on peer" <<< "$out"; then
   pass "plain peer with a vault and a legacy archive: reported as not migrated"
 else
   fail "plain peer lagging misreported"; echo "$out"
@@ -217,6 +245,21 @@ if grep -qF "not migrated on peer" <<< "$out"; then
   pass "plain side here, container peer: the peer's placement is probed"
 else
   fail "container peer of a plain side not probed"; echo "$out"
+fi
+
+# No state directory, here and on a container peer, reports the
+# refusal vera sync now makes rather than a plaintext placement.
+out=$(run_diag nostate)
+if grep -qF "none -- no state directory; vera sync refuses this container until 'vera migrate-state' creates it" <<< "$(local_section "$out")"; then
+  pass "container with no state dir: reported as refused until migrate-state creates it"
+else
+  fail "no-state-dir container misreported"; echo "$out"
+fi
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="0 0 4 0 0" run_diag -r peer migrated)
+if grep -qF "none -- no state directory on peer; vera sync refuses this container until 'vera migrate-state' runs there" <<< "$out"; then
+  pass "container peer with no state dir: reported as refused, naming the host"
+else
+  fail "no-state-dir peer misreported"; echo "$out"
 fi
 
 # The residue section reports stray unison state -- a `.unison` dir

@@ -16,11 +16,18 @@
 # dictated exactly as for a container pair.
 #
 # Runs against a synthetic $HOME with PATH-injected dscl / veracrypt / ssh /
-# unison mocks and -E (print, do not execute). No sudo, no network, no real
+# unison mocks and --dry-run (print, do not execute). No sudo, no network, no real
 # containers, no real ~/.unison. The ssh mock pattern-matches the command
 # string and never evaluates it, so it proves what is ASKED of the peer and
 # what -servercmd is SENT -- not that a live responder honors it (that needs
 # a live peer).
+#
+# The lock close: this node has a mounted state vault, so its plain
+# side is placed in the vault, and the peer has one too unless a scenario is
+# about the peer's vault. A side that is not relocated -- a lagging peer, a
+# peer with no state directory, a plain side on a node with no vault -- is
+# REFUSED rather than synced against plaintext state, and placement never
+# reads the ~/.vera-sync record.
 
 set -u
 
@@ -45,9 +52,15 @@ mkdir -p "$H/onedrive"
 # home: a plain local directory whose peer side is plain too (pure -d pair).
 mkdir -p "$H/home"
 : > "$H/.unison/ar1111legacy"
-# A prior sync of the pair from here, so an empty peer state dir is NOT a
-# first sync unless a test removes this.
+# A prior sync of the pair from here. Since v3.0.0 placement ignores it; it
+# is kept to prove that (section 2).
 echo "canonical_local_root=$H/onedrive" > "$H/.vera-sync/last-sync.onedrive"
+# This node's state vault, mounted (the `vera mount` layout), with its state
+# directory: every plain side here lives in it.
+mkdir -p "$H/volume" "$H/mount/vera-state/vera-state" "$H/mount/vera-state/.unison"
+: > "$H/volume/vera-state"
+ln -s "$H/mount/vera-state/vera-state" "$H/vera-state"
+VSTATE_EXPR="$H/vera-state/../.unison"
 
 cat > "$BIN/dscl" <<MOCK
 #!/usr/bin/env bash
@@ -57,9 +70,15 @@ case "\$*" in
 esac
 MOCK
 
-# No local containers: this node's side is plain for every repo here.
-cat > "$BIN/veracrypt" <<'MOCK'
+# No local containers but the vault: this node's side is plain for every
+# repo here. MOCK_NO_LOCAL_VAULT=1 unlists the vault (and the test removes
+# its symlink): a node with no vault.
+cat > "$BIN/veracrypt" <<MOCK
 #!/usr/bin/env bash
+case "\$*" in
+  *"--list"*)
+    [ "\${MOCK_NO_LOCAL_VAULT:-0}" = 1 ] || echo "1: $H/volume/vera-state /dev/disk8 $H/mount/vera-state" ;;
+esac
 exit 0
 MOCK
 
@@ -77,7 +96,7 @@ MOCK
 #                     remote_root_kind; MOCK_KIND_FAIL=1 makes that round
 #                     trip fail (exit 255)
 #   MOCK_VAULT        the peer's $HOME/vera-state (link|dangling|other|none;
-#                     default none) and MOCK_VEX / MOCK_VMP / MOCK_VLM the
+#                     default link) and MOCK_VEX / MOCK_VMP / MOCK_VLM the
 #                     probe's vault fields (defaults 1 0 0); MOCK_VAULT=link
 #                     also lists vera-state as mounted on the peer
 #   MOCK_SSH_REPLY    reply to remote_state_probe
@@ -94,14 +113,14 @@ printf '%s\n' "--- \$cmd" >> "$SSH_LOG"
 case "\$cmd" in
   *"vk=other"*)
     [ "\${MOCK_KIND_FAIL:-0}" = 1 ] && exit 255
-    echo "\${MOCK_KIND:-link} \${MOCK_VAULT:-none} \${MOCK_VEX:-1} \${MOCK_VMP:-0} \${MOCK_VLM:-0}"; exit 0 ;;
+    echo "\${MOCK_KIND:-link} \${MOCK_VAULT:-link} \${MOCK_VEX:-1} \${MOCK_VMP:-0} \${MOCK_VLM:-0}"; exit 0 ;;
   *"echo dangling"*)
     [ "\${MOCK_KIND_FAIL:-0}" = 1 ] && exit 255
     echo "\${MOCK_KIND:-link}"; exit 0 ;;
   *"command -v veracrypt"*) exit 0 ;;
   *"veracrypt --text --list"*)
     echo "1 /home/peer/volume/onedrive 1G /home/peer/.mounts/onedrive"
-    [ "\${MOCK_VAULT:-none}" = link ] && echo "2 /home/peer/volume/vera-state 1G /home/peer/.mounts/vera-state"
+    [ "\${MOCK_VAULT:-link}" = link ] && echo "2 /home/peer/volume/vera-state 1G /home/peer/.mounts/vera-state"
     exit 0 ;;
   *"unison -version"*) echo "unison version 2.54.0 (ocaml 5.4.1)"; exit 0 ;;
   *"test -L "*) exit "\${MOCK_TEST_L_RC:-1}" ;;
@@ -123,12 +142,12 @@ state_probed() { grep -qF "ex=1; sc=" "$SSH_LOG"; }
 
 #############################################################################
 # 1. -d local + container peer, peer relocated -> UNISON dictated to the
-#    peer's in-container state dir; this side keeps the default dir.
+#    peer's in-container state dir; this side is in its state vault.
 #############################################################################
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer -d onedrive)
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d onedrive)
 ol=$(unison_line "$out" onedrive)
-if grep -qF "env UNISON=$H/.unison unison vera-sync" <<< "$ol"; then
-  pass "relocated peer: this (-d) side keeps the default unison directory"
+if grep -qF "env UNISON=$VSTATE_EXPR unison vera-sync" <<< "$ol"; then
+  pass "relocated peer: this (-d) side is in this node's state vault"
 else
   fail "relocated peer: wrong local state dir: $ol"; echo "$out"
 fi
@@ -156,29 +175,27 @@ else
 fi
 
 #############################################################################
-# 2. -d local + container peer, peer NOT migrated -> legacy (nothing
-#    dictated) plus the migration warning naming the peer.
+# 2. -d local + container peer, peer NOT migrated -> REFUSED,
+#    naming the peer and the verb; unison never runs. An empty peer state
+#    dir with no legacy archive of its own is a first sync whatever the
+#    record here says.
 #############################################################################
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 3 0 1" run_sync -E -r user@peer -d onedrive)
-ol=$(unison_line "$out" onedrive)
-if [ -n "$ol" ] && ! grep -qF -- "-servercmd" <<< "$ol"; then
-  pass "un-migrated peer: nothing dictated, the peer keeps its default dir"
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 3 0 1" run_sync --dry-run -r user@peer -d onedrive); rc=$?
+if [ -z "$(unison_line "$out" onedrive)" ] && [ "$rc" -ne 0 ] \
+   && grep -qF "Refusing 'onedrive': its unison state is not migrated on: user@peer" <<< "$out" \
+   && grep -qF "vera migrate-state" <<< "$out" \
+   && summary_line "$out" onedrive | grep -qF "refused: needs migration (user@peer)"; then
+  pass "un-migrated peer: refused naming the host and 'vera migrate-state', no unison run, rc=$rc"
 else
-  fail "un-migrated peer: wrong invocation: $ol"; echo "$out"
+  fail "un-migrated peer not refused (rc=$rc): $out"
 fi
-if grep -qF "'onedrive' is not migrated on: user@peer" <<< "$out" \
-   && summary_line "$out" onedrive | grep -qF "(needs migration: user@peer)"; then
-  pass "un-migrated peer: warned and annotated ($(summary_line "$out" onedrive | sed 's/^ *//'))"
+# Empty peer state dir, no legacy archive of its own, and a record here: the
+# record is not consulted, so this is a first sync and the peer is dictated.
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 2 0 0" run_sync --dry-run -r user@peer -d onedrive)
+if grep -qF -- "-servercmd" <<< "$(unison_line "$out" onedrive)"; then
+  pass "empty peer state dir, record present: placement ignores the record (dictated)"
 else
-  fail "un-migrated peer: no warning/annotation: $out"
-fi
-# Empty peer state dir, no legacy archive of its own, but a record here: not
-# a first sync, so not dictated (the empty set would resurrect deletions).
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 2 0 0" run_sync -E -r user@peer -d onedrive)
-if ! grep -qF -- "-servercmd" <<< "$(unison_line "$out" onedrive)"; then
-  pass "empty peer state dir with a prior sync on record: not dictated"
-else
-  fail "empty peer state dir dictated despite a prior sync"
+  fail "the record changed the peer's placement: $out"
 fi
 
 #############################################################################
@@ -186,33 +203,44 @@ fi
 #    root): relocated by construction, as for a container pair.
 #############################################################################
 mv "$H/.vera-sync/last-sync.onedrive" "$TEST_DIR/rec"
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 2 0 0" run_sync -E -r user@peer -d onedrive)
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 0 2 0 0" run_sync --dry-run -r user@peer -d onedrive)
 if grep -qF -- "-servercmd" <<< "$(unison_line "$out" onedrive)"; then
   pass "first sync: the peer is dictated its in-container state dir"
 else
   fail "first sync not dictated: $out"
 fi
 mv "$TEST_DIR/rec" "$H/.vera-sync/last-sync.onedrive"
+# A container peer with NO state directory (probe ex=0) is refused naming the
+# host: unison creating it there is the failure since v3.0.0.
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="0 0 2 0 0" run_sync --dry-run -r user@peer -d onedrive); rc=$?
+if [ -z "$(unison_line "$out" onedrive)" ] && [ "$rc" -ne 0 ] \
+   && grep -qF "user@peer has no unison state directory" <<< "$out" \
+   && grep -qF "vera migrate-state -c onedrive" <<< "$out" \
+   && summary_line "$out" onedrive | grep -qF "refused: no state directory on user@peer"; then
+  pass "peer container with no state directory: refused naming the host"
+else
+  fail "peer without a state directory not refused (rc=$rc): $out"
+fi
 
 #############################################################################
 # 4. Skips, never guesses: an interrupted migration on the peer, a failed
 #    state probe, a failed kind probe.
 #############################################################################
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 1 0 1 0" run_sync -E -r user@peer -d onedrive)
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 1 0 1 0" run_sync --dry-run -r user@peer -d onedrive)
 if summary_line "$out" onedrive | grep -qF "skipped: remote migration in progress" \
    && [ -z "$(unison_line "$out" onedrive)" ]; then
   pass "peer staging dir present: skipped"
 else
   fail "peer mid-migration not skipped: $out"
 fi
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="" run_sync -E -r user@peer -d onedrive)
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="" run_sync --dry-run -r user@peer -d onedrive)
 if summary_line "$out" onedrive | grep -qF "skipped: remote state probe failed" \
    && [ -z "$(unison_line "$out" onedrive)" ]; then
   pass "unreadable state probe: skipped"
 else
   fail "failed state probe not skipped: $out"
 fi
-out=$(MOCK_KIND_FAIL=1 MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer -d onedrive)
+out=$(MOCK_KIND_FAIL=1 MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d onedrive)
 if summary_line "$out" onedrive | grep -qF "skipped: remote state probe failed" \
    && [ -z "$(unison_line "$out" onedrive)" ]; then
   pass "failed kind probe for a mounted peer container: skipped, not treated as plain"
@@ -224,10 +252,10 @@ fi
 # 5. A mounted name whose peer $HOME/<name> is a dangling symlink: the peer's
 #    layout is broken, so nothing is dictated, with a warning.
 #    A plain directory or nothing there is a PLAIN peer
-#    (R2): with no vault on the peer, nothing is dictated and the warning
-#    names the host's missing vault.
+#    (R2): its vault is dictated when it has one; with no vault on the peer
+#    the pair is REFUSED naming the host and `vera create --vault`.
 #############################################################################
-out=$(MOCK_KIND=dangling MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer -d onedrive)
+out=$(MOCK_KIND=dangling MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d onedrive)
 ol=$(unison_line "$out" onedrive)
 if [ -n "$ol" ] && ! grep -qF -- "-servercmd" <<< "$ol" && ! state_probed \
    && grep -qF "is not the mount symlink (dangling)" <<< "$out"; then
@@ -236,36 +264,80 @@ else
   fail "kind=dangling handled wrongly: $out"
 fi
 for k in dir none; do
-  out=$(MOCK_KIND=$k MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer -d onedrive)
+  out=$(MOCK_KIND=$k MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d onedrive)
   ol=$(unison_line "$out" onedrive)
-  if [ -n "$ol" ] && ! grep -qF -- "-servercmd" <<< "$ol" && ! state_probed \
-     && grep -qF "user@peer has no state vault" <<< "$out"; then
-    pass "peer \$HOME/onedrive is '$k': a plain peer with no vault, not dictated, warned"
+  if [ -n "$ol" ] && grep -qF -- "-servercmd" <<< "$ol" && grep -qF "vera-state/../.unison" <<< "${ol#*-servercmd}" \
+     && ! state_probed; then
+    pass "peer \$HOME/onedrive is '$k': a plain peer, dictated its state vault"
   else
-    fail "kind=$k handled wrongly: $out"
+    fail "kind=$k with a peer vault handled wrongly: $out"
+  fi
+  out=$(MOCK_KIND=$k MOCK_VAULT=none MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d onedrive); rc=$?
+  if [ -z "$(unison_line "$out" onedrive)" ] && [ "$rc" -ne 0 ] && ! state_probed \
+     && grep -qF "user@peer has no state vault" <<< "$out" \
+     && grep -qF "vera create --vault" <<< "$out" \
+     && summary_line "$out" onedrive | grep -qF "refused: no state vault on user@peer"; then
+    pass "peer \$HOME/onedrive is '$k', peer without a vault: refused naming the host and 'vera create --vault'"
+  else
+    fail "kind=$k without a peer vault not refused (rc=$rc): $out"
   fi
 done
 
 #############################################################################
 # 6. A pure -d pair (name not mounted on the peer) is a plain peer: one
-#    round trip, no container state probe, and with no vault on
-#    the peer nothing is dictated and it still syncs. -X probes nothing.
+#    round trip, no container state probe; with a vault on the
+#    peer it is dictated and syncs. A peer with no vault, or a node here
+#    with no vault, is refused, the peer refusal naming
+#    --allow-unvaulted-peer, which never bypasses the local half.
+#    --plain-peer declares the peer plain and checks it.
 #############################################################################
-out=$(MOCK_KIND=dir MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -r user@peer -d home)
+out=$(MOCK_KIND=dir MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d home)
 hl=$(unison_line "$out" home)
-if [ -n "$hl" ] && ! grep -qF -- "-servercmd" <<< "$hl" && kind_probed && ! state_probed \
+if [ -n "$hl" ] && grep -qF -- "-servercmd" <<< "$hl" && kind_probed && ! state_probed \
    && [ "$(grep -c "vk=other" "$SSH_LOG")" -eq 1 ] \
-   && ! summary_line "$out" home | grep -qF "skipped"; then
-  pass "pure -d pair, peer without a vault: one probe, nothing dictated, still syncs"
+   && grep -qF "env UNISON=$VSTATE_EXPR unison vera-sync" <<< "$hl" \
+   && ! summary_line "$out" home | grep -qE "skipped|refused"; then
+  pass "pure -d pair, vaults on both nodes: one probe, both sides in their vaults, syncs"
 else
   fail "pure -d pair changed: $out"; cat "$SSH_LOG"
 fi
-out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 1 0 0 0" run_sync -E -X -r user@peer -d onedrive)
-ol=$(unison_line "$out" onedrive)
-if [ -n "$ol" ] && ! grep -qF -- "-servercmd" <<< "$ol" && ! kind_probed && ! state_probed; then
-  pass "-X: no probe and nothing dictated for a -d repo (unchanged)"
+out=$(MOCK_KIND=dir MOCK_VAULT=none MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d home); rc=$?
+if [ -z "$(unison_line "$out" home)" ] && [ "$rc" -ne 0 ] \
+   && summary_line "$out" home | grep -qF "refused: no state vault on user@peer" \
+   && grep -qF "add '--allow-unvaulted-peer'" <<< "$out"; then
+  pass "pure -d pair, peer without a vault: refused, naming --allow-unvaulted-peer"
 else
-  fail "-X behavior changed: $ol"; cat "$SSH_LOG"
+  fail "pure -d pair with no peer vault not refused (rc=$rc): $out"
+fi
+# No vault on THIS node: refused before the peer is asked anything.
+mv "$H/vera-state" "$TEST_DIR/vault-link"
+out=$(MOCK_NO_LOCAL_VAULT=1 MOCK_KIND=dir MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d home); rc=$?
+if [ -z "$(unison_line "$out" home)" ] && [ "$rc" -ne 0 ] && ! kind_probed \
+   && grep -qF "Refusing 'home': this node has no state vault" <<< "$out" \
+   && grep -qF "vera create --vault" <<< "$out" \
+   && summary_line "$out" home | grep -qE "refused: no state vault +home"; then
+  pass "local node without a vault: refused naming 'vera create --vault', peer not probed"
+else
+  fail "local no-vault not refused (rc=$rc): $out"
+fi
+out=$(MOCK_NO_LOCAL_VAULT=1 run_sync --dry-run -r user@peer -d home --allow-unvaulted-peer); rc=$?
+if [ -z "$(unison_line "$out" home)" ] && [ "$rc" -ne 0 ] \
+   && summary_line "$out" home | grep -qF "refused: no state vault"; then
+  pass "--allow-unvaulted-peer does not bypass the local half: no vault here is still refused"
+else
+  fail "--allow-unvaulted-peer bypassed the local refusal (rc=$rc): $out"
+fi
+mv "$TEST_DIR/vault-link" "$H/vera-state"
+# --plain-peer declares the peer side plain and verifies it: a peer whose
+# $HOME/onedrive is a symlink (here a mounted container) is refused, never
+# synced into and never dictated a container state dir.
+out=$(MOCK_KIND=link MOCK_SSH_REPLY="1 1 0 0 0" run_sync --dry-run -r user@peer -d onedrive --plain-peer onedrive)
+ol=$(unison_line "$out" onedrive)
+if [ -z "$ol" ] && summary_line "$out" onedrive | grep -qF "skipped: peer not plain" \
+   && kind_probed && ! state_probed; then
+  pass "--plain-peer against a container peer: refused as not plain, nothing dictated"
+else
+  fail "--plain-peer against a container peer: $ol / $(summary_line "$out" onedrive)"; cat "$SSH_LOG"
 fi
 
 #############################################################################

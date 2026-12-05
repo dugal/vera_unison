@@ -51,6 +51,9 @@ build_fixture() {
   rm -rf "$H"
   mkdir -p "$U" "$H/plain" "$H/oldplain" "$H/mount/box" "$H/volume" "$BIN"
   : > "$H/volume/box.hc"
+  # The pre-v3.0.0 per-container sync records, now dead residue.
+  mkdir -p "$H/.vera-sync"
+  echo "canonical_local_root=$H/box" > "$H/.vera-sync/last-sync.box"
   # live: root exists, written today
   write_ar "$U/arLIVE" "$H/plain" "/Users/test/peer/plain"
   echo fp > "$U/fpLIVE"
@@ -138,6 +141,8 @@ done
 if [ "$DARWIN" = true ]; then
   grep -qF "dir  $LIB" <<< "$dead" || fail "dead: dormant Library dir missing"
 fi
+grep -qF "dir  $H/.vera-sync" <<< "$dead" || fail "dead: pre-v3.0.0 ~/.vera-sync missing"
+grep -qF "$H/.vera-sync" <<< "$rep" && fail "report only still names ~/.vera-sync"
 for f in arLIVE arOLD arUNMNT arVOL fpLIVE fpOLD arJUNK default.prf; do
   grep -qF "$U/$f" <<< "$dead" && fail "dead lists $f"
 done
@@ -210,6 +215,7 @@ fi
 for f in arLIVE fpLIVE arOLD fpOLD arUNMNT arVOL arJUNK default.prf; do
   [ -f "$U/$f" ] || fail "--yes deleted kept $f"
 done
+[ -e "$H/.vera-sync" ] && fail "--yes left the pre-v3.0.0 ~/.vera-sync"
 [ -d "$H/plain" ] && [ -d "$H/mount/box" ] || fail "--yes touched a root"
 [ "$FAILED" -eq 0 ] && pass "dead deleted; live, not-synced-lately and report-only survive"
 out=$(run_clean --yes); rc=$?

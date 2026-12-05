@@ -92,8 +92,8 @@ GITHUB_PUBLISHER_TAP := $(shell publish-config github.publisher_tap 2>/dev/null)
 PUBLIC_TARGET        := $(or $(GITHUB_PUBLISHER_TAP),$(filter github,$(BACKEND) $(PROMOTE_PRODUCTION)))
 
 # Source files staged into the tarball. The build: step inlines the seven
-# implementation scripts into $(LIBEXECDIR) and stages the dispatcher +
-# shims into $(BINDIR); $(TARBALL): build below ensures they exist before
+# implementation scripts into $(LIBEXECDIR) and stages the dispatcher
+# into $(BINDIR); $(TARBALL): build below ensures they exist before
 # the recipe copies them in.
 SOURCES  := CHANGELOG.md
 
@@ -145,7 +145,7 @@ $(TARBALL): build $(SOURCES) stamp
 	@mkdir -p $(DISTDIR)
 	$(eval STAGE := $(shell mktemp -d))
 	cp $(SOURCES) $(STAGE)/
-	cp $(BINDIR)/vera $(BINDIR)/vera-* $(STAGE)/
+	cp $(BINDIR)/vera $(STAGE)/
 	mkdir -p $(STAGE)/libexec
 	cp $(LIBEXECDIR)/* $(STAGE)/libexec/
 	find $(STAGE) -exec touch -t $(MTIME) {} +
@@ -384,11 +384,10 @@ verify-publish:
 # --- Preserved targets (pre-schema-1) ---
 
 # The seven implementation scripts are inlined into
-# $(LIBEXECDIR) under bare subcommand names; $(BINDIR) carries the vera
-# dispatcher plus the six vera-* shims (copied verbatim -- neither
-# sources lib/common.sh, so no inline-lib pass is needed for them).
-# migrate-state and clean have no vera-* shim: the shims exist only for names
-# that predate the v2.0.0 dispatcher.
+# $(LIBEXECDIR) under bare subcommand names; $(BINDIR) carries only the vera
+# dispatcher (copied verbatim -- it does not source lib/common.sh, so no
+# inline-lib pass is needed). The six vera-* compatibility shims were removed
+# in v3.0.0.
 build: stamp
 	@mkdir -p $(BINDIR) $(LIBEXECDIR)
 	scripts/inline-lib bin/create_veracrypt.sh   lib/common.sh > $(LIBEXECDIR)/create
@@ -400,8 +399,8 @@ build: stamp
 	scripts/inline-lib bin/migrate_state.sh      lib/common.sh > $(LIBEXECDIR)/migrate-state
 	scripts/inline-lib bin/clean_state.sh        lib/common.sh > $(LIBEXECDIR)/clean
 	cp bin/ssh_private_stderr.sh $(LIBEXECDIR)/ssh-private-stderr
-	cp bin/vera bin/vera-create bin/vera-mount bin/vera-unmount bin/vera-sync bin/vera-diag bin/vera-selftest $(BINDIR)/
-	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/migrate-state $(LIBEXECDIR)/clean $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera $(BINDIR)/vera-create $(BINDIR)/vera-mount $(BINDIR)/vera-unmount $(BINDIR)/vera-sync $(BINDIR)/vera-diag $(BINDIR)/vera-selftest
+	cp bin/vera $(BINDIR)/
+	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/migrate-state $(LIBEXECDIR)/clean $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera
 
 $(TEST_ENV):
 	echo "#!/bin/bash" > $(TEST_ENV)

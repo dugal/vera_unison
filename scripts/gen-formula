@@ -33,11 +33,11 @@ class VeraUnison < Formula
   # veracrypt is a cask: brew install --cask veracrypt
 
   def install
-    # `vera` dispatcher + vera-* compatibility shims on PATH;
-    # the seven inlined implementation scripts live in libexec/ and are exec'd
-    # by the dispatcher (bin/../libexec resolution).
+    # The `vera` dispatcher is the only command on PATH (the
+    # vera-* compatibility shims were removed in v3.0.0); the inlined
+    # implementation scripts live in libexec/ and are exec'd by the
+    # dispatcher (bin/../libexec resolution).
     bin.install "vera"
-    bin.install Dir["vera-*"]
     libexec.install Dir["libexec/*"]
     doc.install "CHANGELOG.md"
   end
@@ -63,8 +63,8 @@ class VeraUnison < Formula
 
   test do
     system "#{{bin}}/vera", "--version"
-    system "#{{bin}}/vera-create", "--version"
-    system "#{{bin}}/vera-selftest", "--version"
+    system "#{{bin}}/vera", "create", "--version"
+    system "#{{bin}}/vera", "selftest", "--version"
   end
 end
 """

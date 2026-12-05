@@ -47,7 +47,7 @@
 
 usage() {
   cat <<EOF
-Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [-c <name>]... [--vault-only] [--dry-run] [--yes] [-D|-E] [-h]
+Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [-c <name>]... [--vault-only] [--dry-run|--debug] [--yes] [-h]
   Move each mounted container's unison archives from the plaintext unison
   directory into the container's state directory (<mount>/<name>/.unison).
   Walks the containers under \$HOME; run it once on every node that syncs.
@@ -63,9 +63,8 @@ Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [-c <name>]... [--vau
              Only the state-vault pass: move plain-side archives into the
              vault, no containers ('vera clean' runs this). Not with -c.
   --dry-run  Print the plan and exit; change nothing.
+  --debug    Print each command, then run it (not with --dry-run)
   --yes      Do not prompt per container (unattended).
-  -D         Debug level 1 (print+run)
-  -E         Debug level 2 (print+skip)
   -h         Show this help and exit
 
   Archives are identified from their headers. One that cannot be positively
@@ -97,7 +96,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.4.1"
+VERSION="v3.0.1"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -113,10 +112,13 @@ VAULT_ONLY=false
 [[ "${1:-}" == "--help" ]] && { usage; exit 0; }
 
 # Long options are stripped before getopts (short options only).
+# --dry-run is this subcommand's dry run (the plan, then exit), so it also
+# stands in for the removed -E; --debug replaces -D. Not both.
 _args=()
 for _a in "$@"; do
   case "$_a" in
-    --dry-run) DRY_RUN=true ;;
+    --dry-run|--dry-run=*) set_debug_flag "$_a"; DRY_RUN=true ;;
+    --debug|--debug=*) set_debug_flag "$_a" ;;
     --yes)     ASSUME_YES=true ;;
     --vault-only) VAULT_ONLY=true ;;
     --help)    usage; exit 0 ;;
@@ -132,8 +134,7 @@ while getopts "hv:m:c:DE" opt; do
     v) VOLUME_DIR="$OPTARG" ;;
     m) MOUNT_DIR="$OPTARG" ;;
     c) ONLY_NAMES+=("$OPTARG") ;;
-    D) DEBUG_LEVEL=1 ;;
-    E) DEBUG_LEVEL=2 ;;
+    D|E) refuse_removed_debug_flag "$opt" ;;
     *) usage >&2; exit 1 ;;
   esac
 done
