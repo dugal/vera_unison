@@ -8,16 +8,16 @@
 #
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [--stdin] [-D|-E] [-h] [SSD_NAME]"
+  echo "Usage: ${VERA_PROG:-$0} [-v <volume_dir>] [-m <mount_dir>] [--stdin] [--debug|--dry-run] [-h] [SSD_NAME]"
   echo "  -v   Volume directory (default: volume)"
   echo "  -m   Mount directory (default: mount)"
   echo "  --stdin  Read the container password from stdin (one line) instead of"
   echo "           prompting, and mount every container without the per-container"
   echo "           y/n prompt (unattended). Forwarded to veracrypt via --stdin so"
-  echo "           it never appears in 'ps' or -D/-E output. \$VERA_PASSWORD is an"
+  echo "           it never appears in 'ps' or debug output. \$VERA_PASSWORD is an"
   echo "           env fallback. Default: prompt per container and for the password."
-  echo "  -D   Debug level 1 (print+run)"
-  echo "  -E   Debug level 2 (print+skip)"
+  echo "  --debug    Print each command, then run it"
+  echo "  --dry-run  Print each command, do not run it (not with --debug)"
   echo "  -h   Show this help and exit"
   echo "  [SSD_NAME]  Name of SSD at /Volumes/<SSD_NAME>. If omitted, uses"
   echo "              \$HOME as base directory (localhost mode)."
@@ -45,7 +45,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.2.0"
+VERSION="v3.1.0"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -53,11 +53,16 @@ MOUNT_DIR="mount"
 DEBUG_LEVEL=0
 QUIET_MODE=false
 
-# strip the long-form --stdin flag before getopts (short options only).
+# strip the long-form flags before getopts (short options only);
+# v3.0.0 adds --debug / --dry-run.
 USE_STDIN=false
 _args=()
 for _a in "$@"; do
-  if [ "$_a" = "--stdin" ]; then USE_STDIN=true; else _args+=("$_a"); fi
+  case "$_a" in
+    --stdin) USE_STDIN=true ;;
+    --debug|--debug=*|--dry-run|--dry-run=*) set_debug_flag "$_a" ;;
+    *) _args+=("$_a") ;;
+  esac
 done
 set -- ${_args+"${_args[@]}"}
 
@@ -68,8 +73,7 @@ while getopts "hv:m:DE" opt; do
     h) usage; exit 0 ;;
     v) VOLUME_DIR="$OPTARG" ;;
     m) MOUNT_DIR="$OPTARG" ;;
-    D) DEBUG_LEVEL=1 ;;
-    E) DEBUG_LEVEL=2 ;;
+    D|E) refuse_removed_debug_flag "$opt" ;;
     *) usage >&2; exit 1 ;;
   esac
 done
@@ -97,7 +101,9 @@ if [ -z "$SSD_NAME" ]; then
   info_msg "No SSD name given; using \$HOME as base directory."
   BASE_DIR="$HOME"
 else
-  BASE_DIR="/Volumes/$SSD_NAME"
+  # VERA_SYNC_VOLUMES_DIR overrides /Volumes (test-only, the same seam as
+  # vera sync), so SSD mode can run against a scratch tree.
+  BASE_DIR="${VERA_SYNC_VOLUMES_DIR:-/Volumes}/$SSD_NAME"
   if [ ! -d "$BASE_DIR" ]; then
     error_msg "SSD '$SSD_NAME' is not mounted at '$BASE_DIR'."
     exit 1
@@ -119,8 +125,27 @@ if [ ! -d "$MOUNT_PATH" ]; then
   run_cmd_with_optional_sudo false mkdir -p "$MOUNT_PATH"
 fi
 
-# Iterate over containers
+# The state vault is mounted FIRST. A plain repo is skipped while
+# the vault is unmounted, so it has to be up before anything else is.
+# D2: never on an SSD -- SSD mode runs one local unison whose state is on the
+# home side, so a vault there would never be read.
+CONTAINER_FILES=()
 for container_file in "$VOLUME_PATH"/*; do
+  [ -f "$container_file" ] || continue
+  _b="$(basename "$container_file")"
+  if is_vault_name "${_b%.*}"; then
+    if [ -n "$SSD_NAME" ]; then
+      warn_msg "Skipping '$container_file': the state vault belongs under \$HOME, never on an SSD."
+      continue
+    fi
+    CONTAINER_FILES=("$container_file" ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"})
+  else
+    CONTAINER_FILES+=("$container_file")
+  fi
+done
+
+# Iterate over containers
+for container_file in ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"}; do
   if [ ! -f "$container_file" ]; then
     continue
   fi
@@ -160,6 +185,18 @@ for container_file in "$VOLUME_PATH"/*; do
         run_cmd_with_optional_sudo false ln -s "$internal_dir" "$symlink_path"
       else
         info_msg "Symbolic link '$symlink_path' already exists."
+      fi
+      # The unison state directory, a SIBLING of the internal dir
+      # (inside the container, above the replica root), mirroring what
+      # create_veracrypt.sh does for a new container. Creating it does not
+      # relocate anything: vera sync relocates a side only once its state
+      # directory holds an archive (per-side placement); a missing one is
+      # what vera sync reports as "not fully initialized". Idempotent; a
+      # directory operation, so no sudo.
+      state_dir="$mount_point/.unison"
+      if [ ! -d "$state_dir" ]; then
+        info_msg "Creating unison state directory: $state_dir"
+        run_cmd_with_optional_sudo false mkdir -p "$state_dir"
       fi
     else
       warn_msg "No directory '$internal_dir' inside container. Skipping symlink."

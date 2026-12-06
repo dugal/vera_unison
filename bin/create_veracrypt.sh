@@ -8,19 +8,26 @@
 #
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} -s <size> [-v <volume_directory>] [-m <mount_directory>] [--stdin] [-D|-E] [-h] <container_name>"
-  echo "  -s <size>          Container size (e.g., 10M, 1G)"
+  echo "Usage: ${VERA_PROG:-$0} -s <size> [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run] [-h] <container_name>"
+  echo "       ${VERA_PROG:-$0} --vault [-s <size>] [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run]"
+  echo "  -s <size>          Container size (e.g., 10M, 1G); with --vault, default 256M"
+  echo "  --vault            Create this node's state vault, the container named"
+  echo "                     'vera-state' that holds the unison state of plain"
+  echo "                     (-d) directories. Takes no container_name; the name"
+  echo "                     is reserved and cannot be used without --vault."
   echo "  -v <dir>           Volume directory (default: volume)"
   echo "  -m <dir>           Mount directory (default: mount)"
   echo "  --stdin            Read the container password from stdin (one line)"
   echo "                     instead of prompting; forwarded to veracrypt via"
-  echo "                     --stdin so it never appears in 'ps' or -D/-E output."
+  echo "                     --stdin so it never appears in 'ps' or debug output."
   echo "                     \$VERA_PASSWORD is an env fallback. Default: prompt."
-  echo "  -D                 Debug level 1 (print+run)"
-  echo "  -E                 Debug level 2 (print+skip)"
+  echo "  --debug            Print each command, then run it"
+  echo "  --dry-run          Print each command, do not run it (not with --debug)"
   echo "  -h                 Show this help and exit"
   echo "  container_name     filename of veracrypt container to create"
-  echo "Example: ${VERA_PROG:-$0} -s 5G personal"
+  echo "Examples:"
+  echo "  ${VERA_PROG:-$0} -s 5G personal"
+  echo "  ${VERA_PROG:-$0} --vault"
 }
 
 # Function to source a sibling library, resolved relative to this script.
@@ -41,7 +48,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.2.0"
+VERSION="v3.1.0"
 
 # Default variables
 VOLUME_DIR="volume"
@@ -50,12 +57,18 @@ SIZE=""
 DEBUG_LEVEL=0
 QUIET_MODE=false
 
-# strip the long-form --stdin flag before getopts (which only handles
-# short options). USE_STDIN drives non-interactive password passthrough.
+# strip the long-form flags before getopts (which only handles
+# short options); v3.0.0 adds --debug / --dry-run. USE_STDIN drives non-interactive password passthrough.
 USE_STDIN=false
+VAULT_MODE=false
 _args=()
 for _a in "$@"; do
-  if [ "$_a" = "--stdin" ]; then USE_STDIN=true; else _args+=("$_a"); fi
+  case "$_a" in
+    --stdin) USE_STDIN=true ;;
+    --vault) VAULT_MODE=true ;;
+    --debug|--debug=*|--dry-run|--dry-run=*) set_debug_flag "$_a" ;;
+    *) _args+=("$_a") ;;
+  esac
 done
 set -- ${_args+"${_args[@]}"}
 
@@ -68,14 +81,28 @@ while getopts "hs:v:m:DE" opt; do
     s) SIZE="$OPTARG" ;;
     v) VOLUME_DIR="$OPTARG" ;;
     m) MOUNT_DIR="$OPTARG" ;;
-    D) DEBUG_LEVEL=1 ;;
-    E) DEBUG_LEVEL=2 ;;
+    D|E) refuse_removed_debug_flag "$opt" ;;
     *) usage >&2; exit 1 ;;
   esac
 done
 shift $((OPTIND - 1))
 
 CONTAINER_NAME="${1:-}"
+
+# The vault is created only through --vault, under its fixed
+# name, so an ordinary container can never take the reserved name.
+if [ "$VAULT_MODE" = true ]; then
+  if [ -n "$CONTAINER_NAME" ]; then
+    error_msg "--vault takes no container name: the state vault is always named '$VAULT_NAME'."
+    exit 1
+  fi
+  CONTAINER_NAME="$VAULT_NAME"
+  SIZE="${SIZE:-256M}"
+elif is_vault_name "${CONTAINER_NAME%.*}"; then
+  error_msg "'$CONTAINER_NAME' is reserved for the state vault. Create it with: ${VERA_PROG:-$0} --vault"
+  exit 1
+fi
+
 if [ -z "$SIZE" ] || [ -z "$CONTAINER_NAME" ]; then
   usage >&2
   exit 1
@@ -110,6 +137,17 @@ VOLUME_PATH="$BASE_DIR/$VOLUME_DIR"
 CONTAINER_PATH="$VOLUME_PATH/$CONTAINER_NAME"
 MOUNT_PATH="$BASE_DIR/$MOUNT_DIR"
 MOUNT_POINT="$MOUNT_PATH/$CONTAINER_NAME"
+
+if [ "$VAULT_MODE" = true ]; then
+  for _f in "$VOLUME_PATH"/*; do
+    [ -f "$_f" ] || continue
+    _b="$(basename "$_f")"
+    if is_vault_name "${_b%.*}"; then
+      error_msg "This node already has a state vault: '$_f'."
+      exit 1
+    fi
+  done
+fi
 
 if [ ! -d "$VOLUME_PATH" ]; then
   info_msg "Creating volume directory '$VOLUME_PATH'..."

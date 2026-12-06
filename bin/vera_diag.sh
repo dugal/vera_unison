@@ -2,12 +2,12 @@
 #
 # vera_diag.sh
 #
-# Diagnostic tool for the vera-* family. Inspects vera-sync's recorded
+# Diagnostic tool for the vera CLI. Inspects vera-sync's recorded
 # state (cached canonical tuples) against on-disk reality (Unison
 # archive files on each side). Replaces the lost signal from the
 # archive-presence gate rollback with an on-demand surface.
 #
-# Read-only: never invokes unison or vera-sync; never writes state.
+# Read-only: never invokes unison or vera sync; never writes state.
 #
 # See docs/spec.md "Cached canonical tuple" + "Unison archive-dir
 # resolution" for the underlying mechanics this tool surfaces.
@@ -18,7 +18,7 @@ usage_main() {
 Usage: ${VERA_PROG:-$0} [-h|--help|--version] <subcommand> [args...]
 
 Subcommands:
-  sync      Inspect vera-sync's cached tuple and on-disk archive files,
+  sync      Inspect vera sync's per-target sync records and on-disk archive files,
             per container, on local and (optionally) remote sides.
   profile   Report which baseline ignore patterns and preferences are
             absent from each vera-sync.prf, and print the lines to add.
@@ -32,14 +32,14 @@ usage_profile() {
 Usage: ${VERA_PROG:-$0} profile [-r] [<container>...]
 
 Compare each vera-sync managed profile against the baseline this version
-of vera-sync would seed, and report which baseline ignore patterns and
+of vera sync would seed, and report which baseline ignore patterns and
 which baseline preferences are absent, with the exact lines to add.
 
 Read-only: never writes to a profile, never creates a directory, never
-invokes unison or vera-sync. Exits 0 whether or not drift is found -- this
+invokes unison or vera sync. Exits 0 whether or not drift is found -- this
 is a diagnostic, not a gate, and nothing wires it into a sync preflight.
 
-Why it exists: vera-sync seeds a profile only when it is missing or empty
+Why it exists: vera sync seeds a profile only when it is missing or empty
 and then preserves it byte-for-byte, so it can never update its own
 baseline on an install that already has a profile. Every baseline addition
 inherits that gap. This command is how you find out.
@@ -60,20 +60,25 @@ usage_sync() {
 Usage: ${VERA_PROG:-$0} sync [-r <host>] [<container>...]
        ${VERA_PROG:-$0} sync --all [-r <host>]
 
-Inspect cached canonical tuple + on-disk Unison archives for one or
-more containers. Read-only.
+Inspect the sync record(s) + on-disk Unison archives for one or
+more containers. Records live beside each side's unison state (the
+container's state directory, or the state vault for a plain directory),
+one per sync target; with -r the record for that peer is compared,
+otherwise the most recent. Read-only. Ends with this node's residue outside the
+unison directories in use: a dormant unison directory and stray
+unison.log files ('vera clean' removes them).
 
 Options:
   -r <host>   Also probe the remote side via SSH.
-  --all       Iterate every container with a cached tuple under
-              ~/.vera-sync/last-sync.*.
+  --all       Iterate every name with a sync record in a mounted
+              container or the state vault.
   -h --help   Print this message.
 
 Examples:
   ${VERA_PROG:-$0} sync                            # all locally-mounted containers, local only
   ${VERA_PROG:-$0} sync personal                   # single container, local only
   ${VERA_PROG:-$0} sync -r myserver personal       # local + remote
-  ${VERA_PROG:-$0} sync --all -r myserver          # every cached repo, both sides
+  ${VERA_PROG:-$0} sync --all -r myserver          # every recorded name, both sides
 EOF
 }
 
@@ -95,7 +100,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v2.2.0"
+VERSION="v3.1.0"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -155,61 +160,133 @@ short_archive() {
 }
 
 # Print one container's diagnostic block. Args: name, remote_host (empty
-# for local-only). Reads cache via get_cached_field; resolves unison-dirs
+# for local-only). Reads the pair's sync record; resolves unison-dirs
 # via find_unison_dir; flags drift in the findings column.
 print_container_diag() {
   local name="$1"
   local host="$2"
-  local cache_file
-  cache_file=$(vera_sync_cache_file "$name")
-
   echo "== $name =="
   echo
 
-  echo "Cached tuple ($cache_file):"
-  if [ ! -f "$cache_file" ]; then
-    echo "  (no cached tuple -- container has not yet been synced by vera-sync)"
-    echo
-    return 0
-  fi
-  local cached_local_root cached_remote_spec cached_unison_ver
-  local cached_local_hash cached_remote_hash cached_ts
-  cached_local_root=$(get_cached_field "$name" "canonical_local_root")
-  cached_remote_spec=$(get_cached_field "$name" "canonical_remote_spec")
-  cached_unison_ver=$(get_cached_field "$name" "unison_version")
-  cached_local_hash=$(get_cached_field "$name" "local_archive_hash")
-  cached_remote_hash=$(get_cached_field "$name" "remote_archive_hash")
-  cached_ts=$(get_cached_field "$name" "last_success_timestamp")
-  printf '  %-24s %s\n' "canonical_local_root"    "$cached_local_root"
-  printf '  %-24s %s\n' "canonical_remote_spec"   "$cached_remote_spec"
-  printf '  %-24s %s\n' "profile_name"            "vera-sync"
-  printf '  %-24s %s\n' "unison_version"          "$cached_unison_ver"
-  printf '  %-24s %s\n' "local_archive_hash"      "${cached_local_hash:-<empty>}"
-  printf '  %-24s %s\n' "remote_archive_hash"     "${cached_remote_hash:-<empty>}"
-  printf '  %-24s %s\n' "last_success_timestamp"  "$cached_ts"
-  echo
-
-  # The state directory is per container when relocation is in
-  # effect, so the dir reported here is resolved the same way vera-sync
-  # resolves it -- by presence of the internal-sibling directory -- rather
-  # than from the global cascade, which would name the wrong directory.
+  # The state directory is per container when relocation is
+  # in effect, so the dir reported here is resolved by the same rule vera-sync
+  # acts on (container_state_relocated) rather than from the global cascade,
+  # which would name the wrong directory. Since `vera mount` creates the state
+  # directory for every container, existence alone is not "relocated" -- an
+  # archive inside it is. This is Stage C's evidence, so it must mean what
+  # the sync does.
   local local_unison_dir local_archives
-  local state_dir="" relocated=false legacy_dir
+  local state_dir="" relocated=false legacy_dir crc=0
   legacy_dir=$(find_unison_dir)
-  if is_container_symlink "$name"; then
+  # The same root-kind test vera sync uses -- the symlink must
+  # resolve into a mounted container of this name. A `-d` symlink into a
+  # plain tree, or a container not mounted here, is not a container side,
+  # and reporting container placement for it would name a remedy that does
+  # not apply.
+  local is_container=false odd_link=false mounts=() mp
+  while IFS= read -r mp; do
+    [ -n "$mp" ] && mounts+=("$mp")
+  done < <(local_vc_mount_points)
+  if symlink_into_mount "$name" "$HOME" ${mounts+"${mounts[@]}"}; then
+    is_container=true
     state_dir=$(container_state_dir "$name")
-    [ -d "$state_dir" ] && relocated=true
+    container_state_relocated "$name" || crc=$?
+    [ "$crc" -eq 0 ] && relocated=true
+  elif is_container_symlink "$name"; then
+    odd_link=true
+  fi
+  # A plain side is placed by the vault rule vera sync uses.
+  local plain_where="" root
+  if [ "$is_container" = false ]; then
+    root=$(cd -P "$HOME/$name" 2>/dev/null && pwd -P) || root=""
+    plain_where=$(plain_side_placement \
+      "$(local_vault_status "$HOME" ${mounts+"${mounts[@]}"})" "$HOME" "$root")
   fi
   if [ "$relocated" = true ]; then
     local_unison_dir="$state_dir"
+  elif [ "$plain_where" = vault ]; then
+    local_unison_dir=$(vault_state_dir)
   else
     local_unison_dir="$legacy_dir"
   fi
+  # Records are per target, beside this side's unison state, and
+  # written only by the node that initiates (a node that only
+  # responds never has one). With -r the record for that peer is the one
+  # compared; without, the most recent. Placement does not depend on any of
+  # it, so with no record only the comparisons are skipped.
+  local record="" rf ts newest="" others=()
+  if [ -n "$host" ]; then
+    local curl
+    curl=$(canonical_ssh_url "$host") \
+      && record=$(sync_record_file "$local_unison_dir" "$name" "$curl/$name")
+    [ -f "$record" ] || record=""
+  fi
+  while IFS= read -r rf; do
+    [ -n "$rf" ] || continue
+    ts=$(get_record_field "$rf" "last_success_timestamp")
+    if [ -z "$host" ] && { [ -z "$record" ] || [[ "$ts" > "$newest" ]]; }; then
+      [ -n "$record" ] && others+=("$record")
+      record="$rf"; newest="$ts"
+    elif [ "$rf" != "$record" ]; then
+      others+=("$rf")
+    fi
+  done < <(sync_record_files "$local_unison_dir" "$name")
+
+  local has_cache=true
+  local cached_local_root="" cached_remote_spec="" cached_unison_ver=""
+  local cached_local_hash="" cached_remote_hash="" cached_ts=""
+  if [ -z "$record" ]; then
+    has_cache=false
+    if [ -n "$host" ]; then
+      echo "Sync record: none for $host on this node -- normal on a node that only responds to syncs, or before this pair's first sync from here; cache comparisons skipped"
+    else
+      echo "Sync record: none on this node -- normal on a node that only responds to syncs; cache comparisons skipped"
+    fi
+  else
+    cached_local_root=$(get_record_field "$record" "canonical_local_root")
+    cached_remote_spec=$(get_record_field "$record" "canonical_remote_spec")
+    cached_unison_ver=$(get_record_field "$record" "unison_version")
+    cached_local_hash=$(get_record_field "$record" "local_archive_hash")
+    cached_remote_hash=$(get_record_field "$record" "remote_archive_hash")
+    cached_ts=$(get_record_field "$record" "last_success_timestamp")
+    echo "Sync record ($record):"
+    printf '  %-24s %s\n' "canonical_local_root"    "$cached_local_root"
+    printf '  %-24s %s\n' "canonical_remote_spec"   "$cached_remote_spec"
+    printf '  %-24s %s\n' "profile_name"            "vera-sync"
+    printf '  %-24s %s\n' "unison_version"          "$cached_unison_ver"
+    printf '  %-24s %s\n' "local_archive_hash"      "${cached_local_hash:-<empty>}"
+    printf '  %-24s %s\n' "remote_archive_hash"     "${cached_remote_hash:-<empty>}"
+    printf '  %-24s %s\n' "last_success_timestamp"  "$cached_ts"
+  fi
+  if [ ${#others[@]} -gt 0 ]; then
+    echo "Other sync targets recorded for '$name':"
+    for rf in "${others[@]}"; do
+      printf '  %-48s %s\n' "$(get_record_field "$rf" "canonical_remote_spec")" \
+        "$(get_record_field "$rf" "last_success_timestamp")"
+    done
+  fi
+  echo
+
   echo "Local archives:"
-  if [ "$relocated" = true ]; then
+  if [ "$is_container" = false ] && [ -n "$plain_where" ] && [ "$plain_where" != no-vault ]; then
+    case "$plain_where" in
+      vault)           printf '  %-24s %s\n' "placement" "vault (plain directory; state in this node's state vault)" ;;
+      legacy)          printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- plain directory's state is still in plaintext; vera sync refuses it until 'vera clean' removes that state (the next sync starts fresh)" ;;
+      no-state-dir)    printf '  %-24s %s\n' "placement" "none -- state vault not fully initialized (no state directory); vera sync refuses this plain directory until the vault is unmounted and remounted using vera mount" ;;
+      vault-unmounted) printf '  %-24s %s\n' "placement" "unknown -- the state vault is not mounted; vera sync skips this plain directory" ;;
+    esac
+  elif [ "$relocated" = true ]; then
     printf '  %-24s %s\n' "placement" "relocated (in container, above the replica root)"
   else
-    printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory)"
+    if [ "$is_container" = true ] && [ "$crc" -eq 2 ]; then
+      printf '  %-24s %s\n' "placement" "none -- container $name not fully initialized (no state directory); vera sync refuses it until it is unmounted and remounted using vera mount"
+    elif [ "$is_container" = true ]; then
+      printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- its state is still in plaintext; vera sync refuses this container until 'vera clean' removes that state (the next sync starts fresh)"
+    elif [ "$odd_link" = true ]; then
+      printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- \$HOME/$name does not resolve into a mounted container here (not mounted, or a symlink into a plain directory); no state vault, so vera sync refuses it until 'vera create --vault'"
+    else
+      printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- plain directory, no state vault; vera sync refuses it until 'vera create --vault'"
+    fi
   fi
   printf '  %-24s %s\n' "unison-dir" "$local_unison_dir"
   local_archives=$(list_archives_local "$local_unison_dir")
@@ -231,15 +308,47 @@ print_container_diag() {
   echo
 
   local remote_unison_dir="" remote_archives=""
-  local remote_probe="" remote_state_ar="" remote_legacy_ar=""
+  local remote_probe="" remote_relocated="" prc=0
   if [ -n "$host" ]; then
-    if [ "$relocated" = true ]; then
-      remote_unison_dir=$(find_unison_dir "$host" --unison-expr "$(remote_state_dir_expr "$name")")
+    # The peer's placement is decided per side, by the same rule
+    # vera-sync applies (peer_state_relocated), not copied from this side.
+    # And by the peer's own root kind, as vera sync decides it for a
+    # `-d` name -- a container here may pair with a plain directory there.
+    # An unreadable kind (older peer shell, failed ssh) falls back to the
+    # previous rule: probe when this side is a container.
+    #
+    # A plain peer side (anything but a resolving symlink) is placed
+    # by the vault rule, from the same one-round-trip probe vera sync uses.
+    # diag does not fetch the peer's veracrypt list, so a resolving
+    # $HOME/vera-state counts as a mounted vault here; vera sync also
+    # requires the list to name it.
+    local remote_kind="" probe_peer=false dprobe vk ve _reserved vl peer_where=""
+    if dprobe=$(remote_d_peer_probe "$host" "$name"); then
+      read -r remote_kind vk ve _reserved vl <<< "$dprobe"
+    fi
+    case "$remote_kind" in
+      link) probe_peer=true ;;
+      dangling) remote_relocated="plain-dangling" ;;
+      dir|none)
+        peer_where=$(peer_plain_placement "$vk" "$ve" 0 "$vl" "$([ "$vk" = link ] && echo true || echo false)")
+        remote_relocated="plain-$remote_kind"
+        [ "$peer_where" = no-vault ] || remote_relocated="vault-$peer_where" ;;
+      *) [ "$is_container" = true ] && probe_peer=true ;;
+    esac
+    if [ "$probe_peer" = true ]; then
       remote_probe=$(remote_state_probe "$host" "$name")
-      if [ -n "$remote_probe" ]; then
-        remote_state_ar=$(echo "$remote_probe" | awk '{print $2}')
-        remote_legacy_ar=$(echo "$remote_probe" | awk '{print $3}')
-      fi
+      peer_state_relocated "$name" "$remote_probe" || prc=$?
+      case "$prc" in
+        0) remote_relocated=true ;;
+        1) remote_relocated=false ;;
+        4) remote_relocated=nostate ;;
+        *) remote_relocated=unknown ;;
+      esac
+    fi
+    if [ "$remote_relocated" = true ]; then
+      remote_unison_dir=$(find_unison_dir "$host" --unison-expr "$(remote_state_dir_expr "$name")")
+    elif [ "$remote_relocated" = vault-vault ]; then
+      remote_unison_dir=$(find_unison_dir "$host" --unison-expr "$(remote_state_dir_expr "$VAULT_NAME")")
     else
       remote_unison_dir=$(find_unison_dir "$host")
     fi
@@ -249,6 +358,19 @@ print_container_diag() {
       echo
       host=""
     else
+      case "$remote_relocated" in
+        true)    printf '  %-24s %s\n' "placement" "relocated (in container, above the replica root)" ;;
+        false)   printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- its state on $host is still in plaintext; vera sync refuses this container until 'vera clean' runs on $host (the next sync starts fresh)" ;;
+        nostate) printf '  %-24s %s\n' "placement" "none -- on $host, container $name not fully initialized (no state directory); vera sync refuses it until it is unmounted and remounted there using vera mount" ;;
+        unknown) printf '  %-24s %s\n' "placement" "unknown (state probe unreadable; vera sync will skip this container)" ;;
+        plain-dir) printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- plain directory on $host, not a container; no state vault there, so vera sync refuses this pair" ;;
+        vault-vault)  printf '  %-24s %s\n' "placement" "vault (plain directory on $host; state in its state vault)" ;;
+        vault-legacy) printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- plain directory's state on $host is still in plaintext; vera sync refuses this pair until 'vera clean' runs on $host (the next sync starts fresh)" ;;
+        vault-no-state-dir) printf '  %-24s %s\n' "placement" "none -- on $host, state vault not fully initialized (no state directory); vera sync refuses this pair until it is unmounted and remounted there using vera mount" ;;
+        vault-vault-unmounted) printf '  %-24s %s\n' "placement" "unknown -- $host's state vault is not mounted; vera sync skips this pair" ;;
+        plain-none) printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- \$HOME/$name does not exist on $host; no state vault there, so vera sync refuses this pair" ;;
+        plain-dangling) printf '  %-24s %s\n' "placement" "legacy (plaintext unison directory) -- \$HOME/$name on $host is a symlink that does not resolve (container not mounted there)" ;;
+      esac
       printf '  %-24s %s\n' "unison-dir" "$remote_unison_dir"
       remote_archives=$(list_archives_remote "$host" "$remote_unison_dir")
       if [ -z "$remote_archives" ]; then
@@ -272,28 +394,47 @@ print_container_diag() {
 
   echo "Findings:"
   local any_finding=false
-  # The sync-side half-migration guard, reported rather than enforced: `vera diag sync` is
-  # read-only, so it names the condition that would make `vera sync` refuse.
-  if [ "$relocated" = true ] && [ "$(archive_count "$state_dir")" -eq 0 ] \
-     && [ "$(archive_count "$legacy_dir")" -gt 0 ]; then
-    echo "  - half-finished relocation: '$state_dir' exists but holds no ar*, while '$legacy_dir' still holds $(archive_count "$legacy_dir"). vera-sync will refuse this container until the archives are moved."
+  # Per-side placement, reported rather than acted on: `vera diag
+  # sync` is read-only, so it names the side vera-sync will refuse.
+  if [ "$is_container" = true ] && [ "$relocated" = false ]; then
+    if [ "$crc" -eq 2 ]; then
+      echo "  - container $name not fully initialized on this node (no state directory), so vera sync refuses it. unmount and remount using vera mount"
+    else
+      echo "  - plaintext state on this node: its archive is still in '$legacy_dir', so vera sync refuses this container. Run 'vera clean' here; the next sync starts fresh."
+    fi
     any_finding=true
   fi
-  if [ "$relocated" = true ] && [ -n "$remote_state_ar" ] \
-     && [ "$remote_state_ar" -eq 0 ] && [ "${remote_legacy_ar:-0}" -gt 0 ]; then
-    echo "  - responder not relocated: this side is relocated but $host holds $remote_legacy_ar archive(s) in its own unison directory and none in the container. vera-sync will refuse this container until $host is relocated too."
+  if [ -n "$host" ] && [ "$remote_relocated" = false ]; then
+    echo "  - plaintext state on $host: its archive is still in $host's own unison directory, so vera sync refuses this container. Run 'vera clean' on $host; the next sync starts fresh."
+    any_finding=true
+  fi
+  if [ -n "$host" ] && [ "$remote_relocated" = nostate ]; then
+    echo "  - On $host, container $name not fully initialized (no state directory), so vera sync refuses it. unmount and remount using vera mount"
+    any_finding=true
+  fi
+  if [ -n "$host" ] && [ "$remote_relocated" = unknown ]; then
+    echo "  - could not read $host's unison state for this container; vera sync will skip it until the probe succeeds."
     any_finding=true
   fi
   if [ -n "$cached_local_hash" ] && [ -z "$local_arX_present" ]; then
     echo "  - cached local_archive_hash is '$cached_local_hash' but no ar$cached_local_hash file exists locally."
     any_finding=true
   fi
-  if [ -z "$cached_local_hash" ] && [ -n "$local_archives" ]; then
+  # With no record, say whether this node has ever synced the
+  # container at all -- no archive here, in its state directory or naming it
+  # from the default one, means it has not, in either direction.
+  if [ "$has_cache" = false ] && [ "$is_container" = true ] \
+     && [ "$(archive_count "$state_dir")" -eq 0 ] \
+     && ! legacy_archive_names_container "$name"; then
+    echo "  - never synced on this node: no archive here names this container. Its first sync uses the state directory."
+    any_finding=true
+  fi
+  if [ "$has_cache" = true ] && [ -z "$cached_local_hash" ] && [ -n "$local_archives" ]; then
     echo "  - cached local_archive_hash is empty but local ar* archives exist; log gap from a prior capture."
     any_finding=true
   fi
-  if [ -n "$host" ] && [ -z "$cached_remote_hash" ] && [ -n "$remote_archives" ]; then
-    echo "  - cached remote_archive_hash is empty but the remote has ar* archives; log gap from a prior capture (possibly a unison-dir asymmetry; rerun vera-sync once to repopulate)."
+  if [ "$has_cache" = true ] && [ -n "$host" ] && [ -z "$cached_remote_hash" ] && [ -n "$remote_archives" ]; then
+    echo "  - cached remote_archive_hash is empty but the remote has ar* archives; log gap from a prior capture (possibly an earlier local/remote unison-dir asymmetry; run vera sync once to repopulate)."
     any_finding=true
   fi
   if [ -n "$host" ] && [ -n "$cached_remote_hash" ] && [ -n "$remote_archives" ]; then
@@ -303,11 +444,15 @@ print_container_diag() {
     fi
   fi
   if [ -n "$host" ] && [ -n "$remote_unison_dir" ] && [ "$remote_unison_dir" != "$local_unison_dir" ]; then
-    echo "  - local and remote unison-dirs differ ('$local_unison_dir' vs '$remote_unison_dir'). This is expected on mixed setups; vera-sync no longer enforces symmetry."
+    echo "  - local and remote unison-dirs differ ('$local_unison_dir' vs '$remote_unison_dir'). This is expected on mixed setups; vera sync does not enforce symmetry."
     any_finding=true
   fi
   if [ "$any_finding" = false ]; then
-    echo "  (none -- cache and on-disk state are consistent)"
+    if [ "$has_cache" = true ]; then
+      echo "  (none -- cache and on-disk state are consistent)"
+    else
+      echo "  (none -- no sync record on this node to compare against)"
+    fi
   fi
   echo
 }
@@ -320,18 +465,52 @@ discover_local_containers() {
     # shellcheck disable=SC2086
     set -- $line
     [ $# -lt 4 ] && continue
+    # The state vault is not a repo; it is reported on its own.
+    is_vault_name "$(basename "$4")" && continue
     basename "$4"
   done < <(veracrypt --text --list 2>/dev/null)
 }
 
-# Iterate every ~/.vera-sync/last-sync.* and emit the container name.
+# The containers `diag sync` reports on -- mount points under $HOME
+# only, as `vera sync` filters its local side, each name once in listing
+# order. A container also mounted from an SSD is one diag subject: every
+# section reads $HOME/<name>, and an SSD pair's archives sit under the
+# home-side placement, so the SSD mount would only repeat it.
+discover_home_containers() {
+  command -v veracrypt >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    # shellcheck disable=SC2086
+    set -- $line
+    [ $# -lt 4 ] && continue
+    case "$4" in "$HOME"/*) ;; *) continue ;; esac
+    is_vault_name "$(basename "$4")" && continue
+    basename "$4"
+  done < <(veracrypt --text --list 2>/dev/null) | awk '!seen[$0]++'
+}
+
+# Every local veracrypt mount point (last field of a listing line), one per
+# line; symlink_into_mount takes these.
+local_vc_mount_points() {
+  command -v veracrypt >/dev/null 2>&1 || return 0
+  while IFS= read -r line; do
+    # shellcheck disable=SC2086
+    set -- $line
+    [ $# -lt 4 ] && continue
+    printf '%s\n' "$4"
+  done < <(veracrypt --text --list 2>/dev/null)
+}
+
+# Every name with a sync record on this node: each container mounted
+# under $HOME, from its own state directory, plus every plain (-d) name
+# recorded in the state vault. Records of an unmounted container are
+# unreadable by construction, so it is not listed.
 discover_cached_containers() {
-  local cache_dir="$HOME/.vera-sync"
-  [ -d "$cache_dir" ] || return 0
-  for f in "$cache_dir"/last-sync.*; do
-    [ -f "$f" ] || continue
-    basename "$f" | sed 's/^last-sync\.//'
-  done
+  local n
+  while IFS= read -r n; do
+    [ -n "$n" ] || continue
+    [ -n "$(sync_record_files "$(container_state_dir "$n")" "$n")" ] && printf '%s\n' "$n"
+  done < <(discover_home_containers)
+  sync_record_names "$(vault_state_dir)"
 }
 
 # ---------------------------------------------------------------------------
@@ -459,7 +638,7 @@ report_one_profile() {
     echo "  Baseline ignore patterns absent (${#missing_ignores[@]}):"
     printf '    %s\n' "${missing_ignores[@]}"
   fi
-  echo "  Add the lines above to this profile by hand -- vera-sync will not"
+  echo "  Add the lines above to this profile by hand -- vera sync will not"
   echo "  rewrite a profile it did not seed."
   return 1
 }
@@ -493,7 +672,7 @@ container_name_set() {
 }
 
 # Enumerate every name worth reporting on: the containers above plus anything
-# with a cached tuple (which picks up `-d` additional directories). The union
+# with a sync record (which picks up `-d` additional directories). The union
 # matters because an unmounted container must be named as unreadable rather
 # than omitted -- silence would read as a clean bill of health.
 discover_profile_containers() {
@@ -542,7 +721,7 @@ cmd_profile() {
       printf '%s\n\n' "$report"
     fi
   else
-    printf 'Seed template (global)\n  %s\n  not seeded yet -- vera-sync will write the current baseline on its next run.\n\n' \
+    printf 'Seed template (global)\n  %s\n  not seeded yet -- vera sync will write the current baseline on its next run.\n\n' \
       "$global_profile"
   fi
 
@@ -579,7 +758,7 @@ cmd_profile() {
       continue
     fi
     if [ ! -f "$p" ] || [ ! -s "$p" ]; then
-      printf "Container '%s'\n  %s\n  not seeded yet -- vera-sync will seed it from the global template, or from\n  the current baseline if that template is empty.\n\n" \
+      printf "Container '%s'\n  %s\n  not seeded yet -- vera sync will seed it from the global template, or from\n  the current baseline if that template is empty.\n\n" \
         "$n" "$p"
       continue
     fi
@@ -598,6 +777,47 @@ cmd_profile() {
   fi
   # Diagnostic, not a gate: exit 0 either way.
   exit 0
+}
+
+# Node-level residue outside the unison directories in use -- the
+# dormant unison directory and stray unison logs -- so a node cannot read
+# "relocated everywhere" while still holding them. It also reports stray unison
+# state: `.unison` dirs nothing reads and unison.log* below $HOME's top level
+# (stray_unison_state), report-only, with the per-path `vera clean
+# --retire` hint. Local only.
+print_residue_diag() {
+  local dormant logs stray f kind p first l
+  dormant=$(dormant_unison_dir)
+  logs=$(stray_unison_logs)
+  stray=$(stray_unison_state)
+  echo "== residue (this node) =="
+  if [ -z "$dormant" ] && [ -z "$logs" ] && [ -z "$stray" ]; then
+    printf '  %-24s %s\n' "residue" "none (no dormant unison dir, no stray unison.log, no stray unison state)"
+    return 0
+  fi
+  if [ -n "$dormant" ]; then
+    printf '  %-24s %s\n' "dormant unison dir" "$dormant ($(archive_count "$dormant") archive(s)) -- never read while ~/.unison exists"
+  fi
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    printf '  %-24s %s\n' "stray log" "$f ($(human_size "$(stat -f '%z' "$f" 2>/dev/null || stat -c '%s' "$f" 2>/dev/null)"))"
+  done <<< "$logs"
+  if [ -n "$dormant" ] || [ -n "$logs" ]; then
+    echo "  - remove with 'vera clean' (dry run first: 'vera clean --dry-run')"
+  fi
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    kind=${l%% *}; p=${l#* }
+    first=true
+    while IFS= read -r f; do
+      if [ "$first" = true ]; then
+        printf '  %-24s %s (%s)\n' "stray unison $kind" "$p" "$f"; first=false
+      else
+        printf '  %-24s %s\n' "" "archive ${f#root }"
+      fi
+    done < <(stray_path_summary "$p")
+    printf '  %-24s %s\n' "" "- report-only; delete with: vera clean --retire $(shell_quote "$p")"
+  done <<< "$stray"
 }
 
 cmd_sync() {
@@ -624,16 +844,18 @@ cmd_sync() {
       [ -n "$n" ] && names+=("$n")
     done < <(discover_cached_containers)
     if [ ${#names[@]} -eq 0 ]; then
-      echo "No cached tuples found under ~/.vera-sync/. Nothing to diagnose."
+      echo "No sync records found in mounted containers or the state vault. Nothing to diagnose."
+      print_residue_diag
       exit 0
     fi
   elif [ ${#names[@]} -eq 0 ]; then
     while IFS= read -r n; do
       [ -n "$n" ] && names+=("$n")
-    done < <(discover_local_containers)
+    done < <(discover_home_containers)
     if [ ${#names[@]} -eq 0 ]; then
-      echo "No containers discovered (veracrypt --text --list is empty or veracrypt absent)."
-      echo "Pass explicit container names, or --all to iterate every cached tuple."
+      echo "No containers discovered under \$HOME (veracrypt --text --list has none there, or veracrypt is absent)."
+      echo "Pass explicit container names, or --all to iterate every recorded name."
+      print_residue_diag
       exit 0
     fi
   fi
@@ -641,6 +863,7 @@ cmd_sync() {
   for n in "${names[@]}"; do
     print_container_diag "$n" "$host"
   done
+  print_residue_diag
 }
 
 [[ "${1:-}" == "--version" ]] && { echo "$VERSION"; exit 0; }

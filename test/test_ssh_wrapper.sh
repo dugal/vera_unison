@@ -37,7 +37,9 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 H="$TEST_DIR/home"
 BIN="$TEST_DIR/bin"
 mkdir -p "$H/.unison" "$H/.vera-sync" "$BIN" "$TEST_DIR/ssd"
-mkdir -p "$H/.mounts/beta/beta"
+# beta's state directory exists, as `vera mount` leaves it; empty with no
+# legacy archive is a first sync, so it is synced rather than refused.
+mkdir -p "$H/.mounts/beta/beta" "$H/.mounts/beta/.unison"
 ln -s "$H/.mounts/beta/beta" "$H/beta"
 
 cat > "$BIN/dscl" <<MOCK
@@ -71,12 +73,17 @@ fi
 cmd=""; for cmd; do :; done
 case "$cmd" in
   *"unison -version"*) echo "unison version 2.54.0 (ocaml 5.4.1)" ;;
+  # --plain-peer probe: a plain directory, no state vault.
+  *"vk=other"*) echo "dir none 0 0 0" ;;
+  # The peer does not run veracrypt and has no vault: the runs pass
+  # --allow-unvaulted-peer, the lock close's one remote bypass.
+  *"command -v veracrypt"*) exit 1 ;;
 esac
 exit 0
 MOCK
 chmod +x "$BIN"/dscl "$BIN"/veracrypt "$BIN"/unison "$BIN"/ssh
 
-# Run a sync script ($1) with -E so the unison argv is printed, not executed.
+# Run a sync script ($1) with --dry-run so the unison argv is printed, not executed.
 run_sync() {
   local script="$1"; shift
   PATH="$BIN:$PATH" HOME="$H" "$script" "$@" 2>&1
@@ -85,7 +92,7 @@ run_sync() {
 unison_lines() { grep -E '^\[DEBUG\] Would run: .*unison vera-sync'; }
 
 # 1. Dev tree, remote mode: -sshcmd names bin/ssh_private_stderr.sh.
-out=$(run_sync "$PROJECT_ROOT/bin/sync_volumes.sh" -E -X -r user@peer)
+out=$(run_sync "$PROJECT_ROOT/bin/sync_volumes.sh" --dry-run --plain-peer beta --allow-unvaulted-peer -r user@peer)
 line=$(printf '%s\n' "$out" | unison_lines)
 if [ -z "$line" ]; then
   fail "1: no unison command printed in remote mode"; printf '%s\n' "$out"
@@ -101,7 +108,7 @@ mkdir -p "$LX"
 scripts/inline-lib bin/sync_volumes.sh lib/common.sh > "$LX/sync"
 cp bin/ssh_private_stderr.sh "$LX/ssh-private-stderr"
 chmod +x "$LX/sync" "$LX/ssh-private-stderr"
-out=$(run_sync "$LX/sync" -E -X -r user@peer)
+out=$(run_sync "$LX/sync" --dry-run --plain-peer beta --allow-unvaulted-peer -r user@peer)
 line=$(printf '%s\n' "$out" | unison_lines)
 if printf '%s\n' "$line" | grep -qF -- "-sshcmd $LX/ssh-private-stderr"; then
   pass "installed layout: -sshcmd routes ssh through libexec/ssh-private-stderr"
@@ -111,7 +118,7 @@ fi
 
 # 3. Wrapper missing: warn, fall back to plain ssh, still sync.
 rm "$LX/ssh-private-stderr"
-out=$(run_sync "$LX/sync" -E -X -r user@peer)
+out=$(run_sync "$LX/sync" --dry-run --plain-peer beta --allow-unvaulted-peer -r user@peer)
 line=$(printf '%s\n' "$out" | unison_lines)
 if [ -n "$line" ] && ! printf '%s\n' "$line" | grep -qF -- "-sshcmd" \
    && printf '%s\n' "$out" | grep -qF "ssh wrapper not found"; then

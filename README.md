@@ -32,45 +32,123 @@ brew install dugal/tap/vera-unison    # installs unison automatically
 
 ## Quickstart
 
-The portable-SSD workflow, end to end:
+Syncing a container with a copy of it on an SSD, end to end:
 
 ```bash
 # 1. Create a 5G encrypted container named 'mydata' (lands in ~/volume/)
 vera create -s 5G mydata
 
-# 2. Move ~/volume/mydata into your SSD's volume/ directory, then mount it
+# 2. Copy the container file to your SSD's volume/ directory
+mkdir -p /Volumes/mySSD/volume
+cp ~/volume/mydata /Volumes/mySSD/volume/
+
+# 3. Mount the local copy, then the SSD copy
+vera mount
 vera mount mySSD
 
-# 3. Sync $HOME/mydata into the mounted container
+# 4. Put a file into the local container
+echo hello > ~/mydata/hello.txt
+
+# 5. Sync the local container with the SSD copy
+#    (Unison lists the new file, then asks "Proceed with propagating
+#    updates?"; answer y)
 vera sync mySSD
 
-# 4. Unmount all containers and eject the SSD when done
+# 6. Check that the file reached the SSD copy
+cat /Volumes/mySSD/mydata/hello.txt     # prints: hello
+
+# 7. Unmount the SSD's containers and eject the SSD
 vera unmount mySSD
 ```
 
-To confirm your install works, run `vera selftest` -- a live-Unison sync smoke
-on a throwaway disk image, no sudo required. To exercise the *whole* pipeline
-(a real create -> mount -> sync -> unmount cycle over a throwaway encrypted
-container), run `vera selftest --full` after `sudo -v` (it needs VeraCrypt,
-macFUSE, and sudo; see "Verify your installation" below).
+Both copies open with the same password: a copied container keeps its
+header. `vera unmount mySSD` dismounts every container mounted from the SSD
+and then ejects it, unless a dismount fails, you declined one under `-i`, or
+you passed `-n`; the local copy stays mounted, and `vera unmount` with no SSD
+name dismounts it. Another Mac joins the same way: copy the container file
+from the SSD into that Mac's `~/volume/`, then mount both copies there.
 
-`vera --help` lists the subcommands; `vera <subcommand> --help` shows each
-one's flags.
+To confirm your install works before you trust it with real data, see
+"Verify your installation" just below. `vera --help` lists the subcommands;
+`vera <subcommand> --help` shows each one's flags.
+
+**Upgrading from an earlier version?** Your Unison archives -- a plaintext
+index of every synced path -- may still be in `~/.unison`, outside
+encryption, and `vera sync` refuses any pair whose state is still there.
+Upgrade every machine first. Then, on each machine that syncs, create a
+state vault once if you sync plain directories with `-d`
+(`vera create --vault`, then `vera mount`), and with everything mounted run
+`vera clean --dry-run` and `vera clean`. Each pair whose state was in
+plaintext starts fresh on its next sync. See "Upgrading from plaintext
+Unison state" and "Cleaning up: `vera clean`" below.
+
+## Verify your installation
+
+`vera selftest` confirms a fresh install actually works before you trust
+it with real data. It comes in two tiers.
+
+**Default -- the sync smoke.** Drives a real `vera sync` run in SSD mode
+against a throwaway disk image and asserts the seeded ignore patterns
+(including `.worktrees`, `.git`, `.venv*`, `node_modules`, `__pycache__` and
+`*.pyc`) are honoured while real content transfers, and that no `unison.log`
+is written.
+VeraCrypt is mocked, so this needs no sudo and no encrypted container:
+
+```bash
+vera selftest             # run the live-unison sync smoke, then clean up
+vera selftest --keep      # keep the scratch dir for inspection
+```
+
+It is fully isolated -- only synthetic scratch data is touched, your real
+home and `~/.unison` are never read or modified -- idempotent across
+repeated runs, and needs no sudo. It exits 0 on success.
+
+**`--full` -- the whole-pipeline smoke.** Drives a real
+`vera create` -> `vera mount` -> `vera sync` -> `vera unmount` cycle over
+a throwaway ~10MB encrypted container in an isolated temp `$HOME`
+(password supplied via `--stdin`). This is the tier that actually
+exercises every command in the Quickstart, not just `sync`:
+
+```bash
+sudo -v                   # cache sudo credentials first
+vera selftest --full      # real create/mount/sync/unmount cycle
+```
+
+It needs VeraCrypt, macFUSE, and non-interactive sudo (mount and unmount
+run VeraCrypt under sudo). When any of those is unavailable it **skips
+cleanly (exit 0)** with a message rather than failing -- so it is safe to
+run in a bare `brew install` container, where the default sync smoke
+remains the meaningful check. Like the default tier it is fully isolated
+and cleans up on exit (`--keep` retains the scratch dir).
+
+**Non-interactive passwords.** `vera create --stdin` and
+`vera mount --stdin` read the container password from stdin (one line)
+instead of prompting, forwarding it to VeraCrypt via `--stdin` so it never
+appears in `ps` output or the `--debug`/`--dry-run` echo. `$VERA_PASSWORD` is an
+environment fallback. These are what let `--full` run unattended; the
+default for both commands remains an interactive prompt.
 
 ## Commands
 
 | Subcommand | Description |
 |---|---|
-| `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory |
-| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, and link `<base>/<name>` into the container |
+| `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory. `--vault` creates this machine's state vault instead (see "The state vault") |
+| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory |
 | `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
 | `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
-| `vera diag` | Read-only diagnostics: `sync` inspects vera sync's cached canonical tuple against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
+| `vera diag` | Read-only diagnostics: `sync` compares vera sync's last-sync record for each target against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
+| `vera clean` | Remove vera's own leftover plaintext Unison files on this machine: deletes the state vera never reads again, after one confirmation, and never moves state anywhere (see "Cleaning up: `vera clean`") |
 | `vera selftest` | Live-Unison sync smoke: drive a real sync on a throwaway volume and assert the seeded ignores are honoured (isolated, idempotent, no sudo). `--full` runs the whole create/mount/sync/unmount pipeline over a real encrypted container (needs VeraCrypt + macFUSE + sudo) |
 
-The flat names `vera-create`, `vera-mount`, `vera-unmount`, `vera-sync`,
-`vera-diag`, and `vera-selftest` also work as thin compatibility shims
-that route through `vera <subcommand>`.
+`vera <subcommand>` is the only command form. The pre-v2.0.0 flat names
+(`vera-create`, `vera-mount`, `vera-unmount`, `vera-sync`, `vera-diag`,
+`vera-selftest`) were removed in v3.0.0: replace each `vera-<name>` with
+`vera <name>` in scripts and shell aliases.
+
+`vera create`, `mount`, `unmount` and `sync` take `--debug` (print each
+command, then run it) and `--dry-run` (print each command, run nothing).
+The two cannot be combined. They replace `-D` and `-E`,
+which were removed in v3.0.0 and now exit 1 naming the replacement.
 
 ## Usage
 
@@ -92,15 +170,17 @@ workflow, or its eventual home on a remote host for the SSH workflow.
 
 ---
 
-vera_unison supports two principal workflows. Pick the one that matches
-how you want your encrypted data to live.
+`vera sync` syncs with one of two kinds of remote: an SSD attached to this
+Mac, or another machine over SSH. Pick the one that matches how you want your
+encrypted data to live.
 
-### Workflow A: portable SSD as the encrypted vault
+### Syncing with an SSD
 
-The SSD holds the container files. You plug it in, mount the
-containers, sync `$HOME/<name>` into each one, then unmount and unplug
-when done. The SSD travels between machines and is the canonical
-replica.
+Each container exists twice: a copy on this Mac (in `~/volume/`) and a copy
+on the SSD (in its `volume/`). You plug the SSD in, mount both copies, sync
+each local container with its SSD copy, then unmount the SSD's containers
+and unplug it. The SSD travels between machines and carries the shared
+replica; every Mac that syncs with it has its own copy of each container.
 
 The SSD must have a `volume/` directory at its root holding the
 container files. After `vera mount` runs, each container is mounted at
@@ -110,8 +190,8 @@ directory. `vera sync` expects this layout.
 
 ```bash
 vera mount mySSD          # walk /Volumes/mySSD/volume/, prompt per container
-vera sync mySSD           # sync $HOME/<name> -> /Volumes/mySSD/<name> per container
-vera unmount mySSD        # unmount all and eject
+vera sync mySSD           # sync $HOME/<name> <-> /Volumes/mySSD/<name> per container
+vera unmount mySSD        # unmount the SSD's containers and eject
 ```
 
 Variants:
@@ -121,9 +201,10 @@ vera unmount -i mySSD     # prompt before each unmount
 vera unmount -n mySSD     # unmount but do not eject
 ```
 
-If any container fails to unmount, the SSD is left mounted.
+The SSD is ejected only when every container mounted from it came down: if a
+dismount fails, or you decline one under `-i`, the SSD is left mounted.
 
-**Keep the SSD name stable.** Workflow A addresses the drive at
+**Keep the SSD name stable.** `vera` addresses the drive at
 `/Volumes/<SSD>`, which macOS derives from the drive's volume name. Give
 the SSD a unique, consistent name (Finder -> right-click -> Rename) and
 avoid plugging in two drives with the same name at once -- otherwise macOS
@@ -131,13 +212,13 @@ appends an ordinal (`/Volumes/mySSD 1`), which `vera sync` refuses to sync
 against. For a mount point that does not depend on the volume name, mount
 by UUID (`diskutil info /Volumes/<SSD> | grep "Volume UUID"`).
 
-### Workflow B: remote host over SSH
+### Syncing with another machine over SSH
 
-The container files live on a remote host. You separately mount them
-on that host (vera_unison does not manage the remote side -- run
-`veracrypt --mount` there, or script it over SSH). With matching mount
-paths on both ends, `vera sync -r` pushes `$HOME/<name>` to the remote
-mount point for each container that is currently mounted locally.
+Each container exists on both machines. Mount it on the other machine
+yourself, with `vera mount` run there (`vera sync` never mounts anything on
+the remote). With the same container names on both ends, `vera sync -r`
+syncs `$HOME/<name>` with the remote's `$HOME/<name>` for each container
+that is currently mounted locally.
 
 ```bash
 vera sync -r user@host    # sync $HOME/<name> -> user@host:<name> per container
@@ -146,21 +227,50 @@ vera sync -r user@host    # sync $HOME/<name> -> user@host:<name> per container
 Before each directory pair, `vera sync` ssh-probes the remote with
 `veracrypt --text --list` and skips any container that is not currently
 mounted there, warning per skip and printing an end-of-run summary. If
-`veracrypt` is not on PATH on the remote at all, the run aborts with a
-hard error; pass `-X` to bypass the check entirely when the remote
-intentionally does not run veracrypt.
+`veracrypt` is not on the PATH of the remote's non-interactive ssh shell,
+`vera sync` prints one info line and treats the remote as having no
+containers mounted: every container is skipped as not mounted there, and
+`-d` directories still sync. The run does not abort.
 
 In remote mode, only containers whose container path is under
 `/Users/`, `/home/`, or `/Volumes/Macintosh HD/` are synced by default;
 pass `-a` to include all discovered containers regardless of container
-path. If client and server Unison versions differ, pass `-A` so Unison
+path. If client and server Unison versions differ, pass `--addversionno` so Unison
 invokes the version-matched binary on the remote.
 
 ```bash
-vera sync -a -r user@host       # include all containers
-vera sync -A -r user@host       # mismatched unison versions
-vera sync -X -r user@host       # bypass remote-mount-detection (remote has no veracrypt)
+vera sync -a -r user@host                       # include all containers
+vera sync --addversionno -r user@host           # mismatched unison versions
+vera sync -r user@host -d box --plain-peer box  # container 'box' into a plain directory on the remote
+vera sync -r user@host -d notes --allow-unvaulted-peer
+                                                # plain dir to a remote with no state vault
 ```
+
+`--plain-peer <name>` (also `--plain-peer=<name>`, repeatable) says that
+`<name>` is a plain directory on the other side (the remote host, or the
+SSD), not a container. It marks a name already in the run -- a discovered
+container or a `-d` directory -- and never adds one. It is required to sync
+a local container into a plain directory, because that writes decrypted
+content to an unencrypted directory; without it such a name is skipped.
+With it, the plain directory is created if it does not exist yet. On a name
+that is plain on this side it only asserts what the other side is.
+`vera sync` verifies the claim: if the other side's path is a symlink (a
+container mount point, mounted or not), the name is skipped as
+`skipped: peer not plain`.
+
+A plain directory on the remote keeps its Unison state in the remote's
+state vault. If the remote has no vault, the name is refused
+(`refused: no state vault on <host>`), whether or not the remote runs
+VeraCrypt, and the message names `--allow-unvaulted-peer`. With that flag
+the remote's side keeps its state in its plaintext unison directory, with
+one warning per run. It is never inferred from the remote: a `command -v
+veracrypt` over ssh sees only the non-interactive PATH, so "not found" is
+not proof that the remote cannot have a vault.
+
+Flags that do not apply in the current mode are errors, not ignored: `-a`,
+`--addversionno` and `--allow-unvaulted-peer` need `-r`, and an `SSD_NAME`
+argument is an error with `-r`. `-X` and `-p` were removed in v3.0.0;
+passing either exits 1 and names `--plain-peer`.
 
 This workflow assumes the locally mounted containers are the same set
 you want pushed remotely. The remote side must already have matching
@@ -179,25 +289,23 @@ vera sync -d notes -d dotfiles -r user@host
 For local mode, the destination is created on the SSD if missing. For
 remote mode, Unison creates it on the remote side if permissions allow.
 
-In remote mode, `-d <name>` refuses to sync when remote `$HOME/<name>`
-is a symlink AND `<name>` is NOT in the remote's currently-mounted
-VeraCrypt container list. That sub-case typically means a
-vera-mount-managed (`vera mount`) mount layer is currently unmounted, and a sync
-would write into the mount-point host directory; those bytes would be
-shadowed once the container is later mounted. The symlink probe does
-NOT inspect the link target, so the refusal also fires on unrelated
-user symlinks (e.g. a hand-made `ln -s ~/Documents/notes ~/notes`)
-and on stale/dangling symlinks left over from decommissioned
-containers. If your `-d` target on the remote is a real symlink that
-you want vera sync to follow, either replace it with a plain
-directory on the remote, or pass `-X` to bypass the remote-side check
-entirely.
+`-d <name>` may name a plain directory or a mounted container on either
+side; what is actually at `$HOME/<name>` on each side decides how it is
+treated. A plain directory into a mounted container on the remote is the
+intended way to sync a machine without VeraCrypt (a dev environment, a
+cloud-storage folder) into one that has it.
 
-When the remote container IS currently mounted, `-d <name>` proceeds:
-Unison resolves the remote symlink through to the decrypted directory
-and merges content. This is the intended plain-dir-to-decrypted-layer
-flow -- common when the local side is a dev environment without
-VeraCrypt and the remote is a workstation that has it.
+A plain directory's Unison state is a plaintext index of its files, so it
+is kept inside the machine's state vault, not in `~/.unison`. Since v3.0.0
+a plain directory on a machine with no vault is refused
+(`refused: no state vault`), naming `vera create --vault`; on the remote
+side only, `--allow-unvaulted-peer` accepts plaintext state there instead.
+See "The state vault" below.
+
+Which combinations sync, which are skipped, and why, is in "Supported
+pairings" below. The refusal you are most likely to meet: on an SSH remote,
+`-d <name>` is skipped when the remote's `$HOME/<name>` is a symlink but no
+container of that name is mounted there (see "Troubleshooting").
 
 ### Localhost mode (no SSD, no remote)
 
@@ -214,59 +322,6 @@ vera unmount              # unmount only; no eject
 (The v1.x `-l` flag is gone; omitting the SSD name means the same
 thing.) There is no localhost mode for `vera sync` -- with no SSD and
 no remote, there is no destination for it to sync to.
-
-### Diagnostics: inspect cache vs on-disk state
-
-`vera diag` reads what vera sync recorded after each successful sync
-(at `~/.vera-sync/last-sync.<name>`) and compares it against the
-actual `ar*` archive files in each side's resolved Unison
-archive-dir. It is read-only -- it never invokes Unison or vera sync
--- and is safe to run at any time.
-
-```bash
-vera diag sync                       # all locally-mounted containers, local side only
-vera diag sync personal              # one container
-vera diag sync -r user@host          # add remote-side probe over SSH
-vera diag sync --all -r user@host    # every container with a cached tuple, both sides
-vera diag profile                    # which baseline entries each profile is missing
-```
-
-The output groups by container and ends with a findings line. "No
-findings" is the healthy state; surfaced findings name the specific
-drift (empty cached hash with archives present on disk, cached hash
-not matching any on-disk archive, mismatched local/remote
-Unison-dirs, etc.) with enough context to act on.
-
-`vera diag sync` also reports each container's placement (`relocated` or
-`legacy`) and whether either migration guard would make `vera sync` refuse
-it. `vera diag profile` compares the global seed template and each mounted
-container's `vera-sync.prf` against the current baseline and prints the
-exact lines a profile is missing. It writes nothing and always exits 0, and
-an unmounted container is reported as unreadable rather than clean.
-
-### Recovery: forced sync with an explicit winning side
-
-When two roots were previously synced and one side was subsequently
-wiped, Unison's archive will interpret the missing files as deletions
-and propagate them back to the surviving side. `vera sync -F <side>`
-is the recovery path; `<side>` names which side wins (overwrites the
-other):
-
-```bash
-vera sync -F local mySSD             # SSD workflow, local overwrites SSD
-vera sync -F ssd   mySSD             # SSD workflow, SSD overwrites local
-vera sync -F local -r user@host      # SSH workflow, local overwrites remote
-vera sync -F remote -r user@host     # SSH workflow, remote overwrites local
-```
-
-`-F` passes `-ignorearchives -force <winning_root>` to Unison and
-prompts per volume with a FORCED SYNC block naming the winning side,
-losing side, and the effect; the user must type the winning side
-keyword (`local`, `remote`, or `ssd`) to proceed -- typing anything
-else skips the volume. `-F` is incompatible with `-q` (quiet mode)
-by design: the per-volume prompt cannot be suppressed. Use only
-after one side has been wiped; this overwrites the losing side
-unconditionally.
 
 ### Customizing the sync profile (`vera-sync.prf`)
 
@@ -369,21 +424,9 @@ which in a hub topology is several machines, while a node that only ever
 receives syncs needs nothing. The ignore patterns likewise take effect
 from the initiating side's profile.
 
-**The old log is not deleted for you.** `log = false` stops new writes;
-it does not remove what is already there. On each initiating machine:
-
-```bash
-ls -l ~/.unison/unison.log          # see how much is there first
-rm ~/.unison/unison.log
-```
-
-On macOS, deleting it does **not** immediately remove the plaintext from
-local APFS snapshots -- those typically hold it for around 24 hours. If
-that matters to you, either wait for the snapshots to rotate or remove
-them explicitly with `tmutil deletelocalsnapshots <timestamp>`, noting
-that doing so gives up your local undo window. Whether your Time Machine
-destination also retains a copy is unestablished; if it does, the
-retention is Time Machine's own policy rather than 24 hours.
+**The old log is not deleted by `log = false`.** That setting stops new
+writes; it does not remove what is already there. `vera clean` does: see
+"Cleaning up: `vera clean`".
 
 ### Syncing a directory derived from git
 
@@ -447,17 +490,24 @@ are relying on.
    up, use `git bundle`, a remote, or exclude the tree and back it up by
    other means.
 
-### Relocating Unison state into the container
+## Where Unison keeps its state
 
 Unison keeps an *archive* per replica pair: a complete index of every path it
-has seen, with filenames in the clear. By default it lives in your Unison
-directory (`~/.unison`), which is outside the encrypted container and survives
-unmounting -- so `strings` on one archive file recovers the entire file list of
-a container that is otherwise sealed. The same directory holds Unison's backup
-copies of replaced files, which are file *contents*, not just names.
+has seen, with filenames in the clear, plus the peer it pairs with. By default
+it lives in your Unison directory (`~/.unison`), which is outside the
+encrypted container and survives unmounting -- so `strings` on one archive
+file recovers the entire file list of a container that is otherwise sealed.
+The same directory holds Unison's backup copies of replaced files, which are
+file *contents*, not just names.
 
-Unison cannot run without archives. The fix is to move them inside the
-container, which `vera sync` supports per container:
+Unison cannot run without archives, so vera keeps them in encrypted storage
+instead: a container's inside that container, and a plain directory's inside
+the machine's state vault. Each side of a sync is placed on its own, by what
+its root is.
+
+### Containers
+
+A container's state lives inside it:
 
 ```
 ~/volume/mydata                        the container file
@@ -476,102 +526,255 @@ side, and `vera sync -F` cannot reach it either. It is reachable as
 container *name* has to match across your machines -- usernames, `/Users` vs
 `/home`, and different mount directories do not have to.
 
-**Containers created by `vera create` already have it.** A container created
-by this version has the `.unison` directory from the start, and its first sync
-uses it. Nothing below applies to a new container.
+**Every container has the directory.** `vera create` makes `.unison` for a
+new container, and `vera mount` makes it for every container it mounts, so
+the directory is always there and starts empty. `vera sync` decides placement
+**separately for each side** of a sync and always uses the state directory: a
+container's first sync goes straight into it, so a new container never
+touches `~/.unison` at all. A container whose state directory is missing is
+refused as not fully initialized -- unmount it and mount it again with
+`vera mount`, which creates the directory. A container that still has an
+archive in the plaintext Unison directory is refused until `vera clean`
+removes it (see "Upgrading from plaintext Unison state").
 
-**`vera sync` relocates a container when its state directory exists**, and
-otherwise behaves exactly as it always has. There is no flag and no global
-switch: you migrate one container at a time, and `vera sync` never creates the
-directory for you, because creating it is how you say you want this.
+### The state vault
 
-#### Migrating an existing container
+A plain directory synced with `-d` has no container to keep its state in. Its
+archive is still worth hiding: besides every file name in the directory, it
+names the peer machine and the peer's root, and it outlives the directory.
+The state vault is a small container, one per machine, that holds the Unison
+state of every plain directory that machine syncs.
 
-Do this **per machine, for every machine you sync this container between** --
-see footgun 2. Mount the container first.
+```bash
+vera create --vault        # once per machine; ~/volume/vera-state, 256M (-s to change)
+vera mount                 # mounts the vault first, with your other containers
+```
 
-1. Find the archive files belonging to this pair:
+```
+~/volume/vera-state                    the vault file
+~/mount/vera-state/.unison             shared state for every plain directory
+~/vera-state -> ~/mount/vera-state/vera-state   its mount symlink
+```
 
-   ```bash
-   vera diag sync -r user@host        # or: vera diag sync mySSD
-   ```
+The vault is an ordinary VeraCrypt container that vera treats specially by
+name: `vera mount` mounts it first and `vera unmount` dismounts it last, it is
+never synced itself (`-d vera-state` is refused), and the name cannot be used
+for any other container. It lives under your home only; a vault file on an
+SSD is skipped, because an SSD sync keeps all state on the home side. If you
+create it outside `~/volume` with `-v`, mount it with its own
+`vera mount -v <dir>` before anything else: plain directories are skipped
+while it is unmounted.
 
-   The archives for the pair you are migrating are tagged `[matches cached
-   local_archive_hash]`. If there is no tag (you have not synced recently),
-   `unison vera-sync -showarchive -batch ~/<name> <the other root>` prints
-   `hashcode is <hash>` for each side, and the files are `ar<hash>` and
-   `fp<hash>`.
+For each plain side of a sync, `vera sync` decides:
 
-2. Create the state directory and **move** -- not copy -- those files into it:
+- **Vault mounted:** the state goes in the vault. A directory whose archive is
+  still in `~/.unison` is refused (`refused: plaintext unison state (local)`)
+  until `vera clean` removes that archive; the pair then starts fresh.
+- **Vault exists but is not mounted:** that directory is skipped
+  (`skipped: state vault not mounted`). Its archive may be inside the vault,
+  and syncing without it would start from an empty archive, which brings
+  deleted files back. Mount the vault and sync again.
+- **No vault on this machine:** the directory is refused
+  (`refused: no state vault`), naming `vera create --vault`. Before v3.0.0 its
+  state stayed in plaintext `~/.unison` with a warning; that is no longer
+  possible.
 
-   ```bash
-   mkdir -p ~/<name>/../.unison
-   mv ~/.unison/ar<hash> ~/.unison/fp<hash> ~/<name>/../.unison/
-   ```
+The same rule applies to an SSH remote's plain side: the machine running
+`vera sync` checks whether the remote has a vault and tells the remote's
+Unison where its state is, as it does for a remote container. A remote with
+no vault is refused (`refused: no state vault on <host>`), naming the host
+and `--allow-unvaulted-peer`, which keeps that remote side's state in its
+plaintext `~/.unison` instead (one warning per run).
 
-   Leave the profile alone; `vera sync` seeds the container's own copy from
-   `~/.unison/vera-sync.prf` on the next run, so your customizations come
-   along. If you have set a `backupdir`, move its contents too, or accept
-   starting fresh.
+As for containers, only the *name* `vera-state` has to match across machines.
 
-3. Run `vera sync` as usual and confirm the placement:
+### Supported pairings
 
-   ```bash
-   vera diag sync -r user@host | grep placement
-   # placement   relocated (in container, above the replica root)
-   ```
+Every synced directory is a pair of roots, one on the local node and one on
+the remote. What each root is -- a mounted container or a plain directory --
+decides whether the pair is synced and where Unison keeps its state for it.
+The tables below list every pairing by tier: the standard ones, the ones that
+work but are not the expected shape, the ones made difficult on purpose, and
+the ones that are excluded.
 
-4. When every machine for this container is done, remove what is left behind:
+#### Terms
 
-   ```bash
-   ls -l ~/.unison          # check what is still there and whose it is
-   rm ~/.unison/ar<hash> ~/.unison/fp<hash>
-   ```
+- **Local:** the node where you run `vera sync`.
+- **Remote:** the other end of the sync: an SSH host (`-r`), or an SSD
+  attached to the local node.
+- **`<name>`:** the one name that identifies a synced directory on both
+  sides. Its root is `$HOME/<name>` on the local node, `$HOME/<name>` on an
+  SSH host, and `/Volumes/<SSD>/<name>` on an SSD. The name must be the same
+  on both sides; nothing else has to match.
+- **`<dir>`:** the `<name>` given to `-d`. Without `-d`, `vera sync` syncs
+  every mounted container, each under its own `<name>`; `-d <dir>` adds one
+  more name to the run. Whether a root is C or P is decided by what is at
+  that path on each side, never by `-d`, so `-d <dir>` can name a plain
+  directory or a mounted container.
+- **C (container):** a mounted VeraCrypt container. Its root `<name>` is the
+  symlink `vera mount` creates, pointing into the container's top-level
+  directory.
+- **P (plain directory):** an ordinary, unencrypted directory, not inside
+  any container.
+- **Vault:** the node's state vault, an encrypted VeraCrypt container named
+  `vera-state`, one per node, created with `vera create --vault`. It holds
+  the Unison state of plain directories so that state is not left in
+  plaintext. "P + vault" means that node has its vault mounted.
+- **State:** where Unison's archive files for the pair are kept. They are a
+  plaintext index of every synced file name, which is why their location
+  matters. Unison keeps one archive per root; in an SSD sync one Unison
+  process on the local node handles both roots, so both archives are on the
+  local side.
 
-   Deleting unlinks the file; it does not overwrite the blocks, and FileVault
-   is the control for that layer. On macOS, deleting also does **not**
-   immediately remove the plaintext from local APFS snapshots -- those
-   typically hold it for around 24 hours. Either wait for them to rotate or
-   remove them explicitly with `tmutil deletelocalsnapshots <timestamp>`,
-   noting that doing so gives up your local undo window. Whether your Time
-   Machine destination also retains a copy is unestablished; if it does, the
-   retention is Time Machine's own policy rather than 24 hours.
+#### Standard
 
-   Do not delete the whole directory: it holds archives for every *other* pair
-   you sync, plus your seed template.
+| Remote | Local root | Remote root | Flag | Local state | Remote state |
+|---|---|---|---|---|---|
+| SSH host | C | C | - | Inside the local container | Inside the remote container |
+| SSD | C | C | - | Both archives inside the local container | None; the SSD holds no state |
+| SSH host | P + vault | P + vault | `-d <dir>` | In the local vault | In the remote vault |
 
-#### Three things that go wrong
+#### Supported, not the expected shape
+
+| Remote | Local root | Remote root | Flag | Local state | Remote state |
+|---|---|---|---|---|---|
+| SSH host | P + vault | C | `-d <dir>` | In the local vault | Inside the remote container |
+| SSD | P + vault | C | `-d <dir>` | Both archives in the local vault | None; the SSD holds no state |
+| SSD | P + vault | P | `-d <dir>` | Both archives in the local vault | None; the SSD holds no state |
+| SSH host | C | C | `-d <dir>` | Inside the local container | Inside the remote container |
+| SSH host | P + vault | P, no vault on the remote | `-d <dir> --allow-unvaulted-peer` | In the local vault | Plaintext `~/.unison` on the remote |
+
+The C-to-C row with `-d <dir>` puts its state in exactly the same places as
+the standard C-to-C row: the flag is accepted and changes nothing.
+
+#### Refused since v3.0.0
+
+Each side is judged on its own, in any row above. In v2.x these synced
+against plaintext `~/.unison` with a warning; since v3.0.0 the repository is
+refused, its outcome says why, and the run exits non-zero.
+
+| A side whose root is... | Outcome | Fix |
+|---|---|---|
+| P on a node with no vault | `refused: no state vault` (`... on <host>` for the remote) | `vera create --vault`, then `vera mount`, on that node |
+| C, or P + vault, whose state is still in a plaintext Unison directory | `refused: plaintext unison state (<sides>)`, naming every such side | `vera clean` on each listed node; the pair starts fresh on its next sync |
+| C, or a mounted vault, with no state directory | `refused: no state directory` (`... on <host>` for the remote) | Unmount it and mount it again with `vera mount` on that node, which creates the directory |
+
+There is no flag that turns this off on the local side. On the remote, the one
+exception is `--allow-unvaulted-peer`: a plain remote side with no vault keeps
+its state in the remote's plaintext `~/.unison`, with one warning per run. It
+is never implied, whether or not the remote runs VeraCrypt; every
+`refused: no state vault on <host>` names it.
+
+#### Made difficult on purpose
+
+| Remote | Local root | Remote root | Flag | Local state | Remote state | Why |
+|---|---|---|---|---|---|---|
+| SSH host | C | P | `--plain-peer <name>`, otherwise skipped | Inside the local container | In the remote vault; refused if the remote has none | Writes decrypted content to a plaintext directory on the remote |
+| SSD | C | P | `--plain-peer <name>`, otherwise skipped | Both archives inside the local container | None; the SSD holds no state | Writes decrypted content to a plaintext directory on the SSD |
+| SSH host | C | P, no vault on the remote | `--plain-peer <name> --allow-unvaulted-peer` | Inside the local container | Plaintext `~/.unison` on the remote | Writes decrypted content to a plaintext directory on the remote, and its Unison index of that content stays in plaintext there |
+
+- C to P needs `--plain-peer <name>`, which says exactly that: `<name>` is
+  a plain directory on the other side. `-d` alone is not enough (since
+  v3.0.0): it only adds a name to the run, whatever each side's root turns
+  out to be, so typing it doesn't confirm that decrypted content will be
+  written to a plaintext directory. Without `--plain-peer`, the name is
+  skipped as `skipped: container to plain needs --plain-peer` with a message
+  naming the flag; with it, `vera sync` prints one line saying what it is
+  doing, then syncs, creating the plain directory if it is missing.
+- `--plain-peer` declares the other side plain and is checked: it never
+  sends the remote's Unison to a container's state directory, and a remote
+  vault is used for the remote's side when it is mounted there.
+
+#### Excluded
+
+| Situation | What happens | Why |
+|---|---|---|
+| A container is not mounted on the local node | Without `-d` it is not part of the run, since `vera sync` only finds mounted containers. With `-d <dir>` it is skipped. | There is nothing to sync from |
+| The container for `<name>` is not mounted on the SSH host | Skipped | An unmounted container's mount point is an empty directory. Syncing to it would delete local files, or write files that disappear from view once the container is mounted. |
+| A `<name>` synced without `-d` is not the `vera mount` symlink on the local node or the SSH host | Skipped | Without `-d`, `<name>` must be a container on both sides. Anything else risks writing decrypted content into a plaintext directory. Add `--plain-peer <name>` if the remote side is meant to be a plain directory. |
+| A `<name>` declared plain on the other side (`--plain-peer <name>`) is a symlink there | Skipped (`skipped: peer not plain`) | A symlink there is a container mount point. Mounted, the pair is C to C and needs no `--plain-peer`; unmounted, files written there disappear from view once the container is mounted. |
+| The local and remote names differ only in upper or lower case | Skipped | The pair cannot be matched reliably |
+| The SSD is mounted as `/Volumes/<SSD> 1` | The whole run is refused | macOS adds that suffix when two drives share a name, so vera cannot be sure it has the right drive |
+| A node has a vault but it is not mounted (local node or SSH host) | Each `<dir>` whose state belongs in that vault is skipped | The state is inside the unmounted vault. Syncing without it would make Unison treat every file as new and bring deleted files back. |
+| `-d vera-state` | Refused | The vault holds state; it is never synced itself |
+| A vault file is on an SSD | `vera mount` skips it | An SSD sync keeps all state on the local node, so a vault on the SSD would never be used |
+| The local and remote directories have different names | Not supported; cannot be expressed | vera pairs directories by name |
+| Linux | Not supported | vera relies on macOS-only tools |
+| `vera sync` with no SSD and no `-r` | Refused | There is nothing to sync to |
+| A flag that does not apply in the mode: `-a`, `--addversionno` or `--allow-unvaulted-peer` without `-r`; an `SSD_NAME` with `-r` | Refused, exit 1, before any sync | A flag that would be silently ignored hides a mistake |
+| `-X` or `-p` (removed in v3.0.0) | Refused, exit 1, naming `--plain-peer` | Kind is detected per name; the remaining consent is per name |
+| A local `vera` older than v2.4.0 syncs with an SSH host whose state is already in a container or vault | **Not prevented:** the sync fails with "inconsistent state" | The older version does not tell the remote's Unison where its state is. Upgrade every node. |
+| The SSH host's own setup tries to control where its state goes | **Not prevented:** has no effect | The local `vera` starts the remote's Unison over SSH and tells it where to keep its state. Nothing configured on the SSH host overrides that. |
+
+### Upgrading from plaintext Unison state
+
+Archives written by a version before v3.0.0 may still be in `~/.unison`, and
+`vera sync` does not sync against them: a pair whose state is still there,
+on either side, is refused as `refused: plaintext unison state (<sides>)`
+(for example `refused: plaintext unison state (local, user@host)`) and the run
+exits non-zero. The remedy is to remove that plaintext state, not to move
+it. On **every machine that syncs**, with its containers (and its vault, if
+it has one) mounted:
+
+```bash
+vera clean --dry-run     # list what would be deleted; changes nothing
+vera clean               # delete it after one confirmation
+```
+
+The next sync of each such pair starts fresh, with its new archive created
+inside the container (or the state vault, for a `-d` directory). Starting
+fresh means Unison compares the two sides as if they had never been synced:
+files that are the same on both sides are left alone, a file that exists on
+only one side is copied to the other -- including one you deleted on the
+other side since the last sync, which comes back -- and a file that differs
+between the sides is a conflict for you to resolve. So sync each pair one
+last time with the version you are upgrading from, then upgrade and clean.
+
+Upgrade every machine first: an older `vera sync` started against a machine
+that keeps its state in a container does not tell that machine where its
+state is (see the last rows of "Excluded"). Then check both sides of each
+pair:
+
+```bash
+vera diag sync -r user@host | grep placement
+# placement   relocated (in container, above the replica root)
+```
+
+### Three things that go wrong
 
 1. **Pointing Unison at an empty archive directory is equivalent to deleting
    the archives.** With no archive, a file present on one side and absent on
    the other is indistinguishable from a new file, so deletions come back and
-   conflicts appear across the whole tree. That is why step 2 is a `mv`. If
-   you create the directory but do not move the files, `vera sync` refuses the
-   container and says so -- it does not sync and then explain.
+   conflicts appear across the whole tree. That is why `vera sync` never
+   points a side at an empty state directory while an archive naming that
+   container is still in `~/.unison` -- it refuses the sync until
+   `vera clean` removes the archive, so the fresh start is a decision you
+   made rather than an accident.
 
    A related signal: if Unison greets the next run with *"No archive files
-   were found for these roots"*, it did not find the archive you moved -- you
-   moved a different pair's files, or moved them somewhere else. That warning
-   is normal on a genuine first sync and is a red flag on a migration. Answer
-   `q` and check before letting it proceed. `vera sync`'s own refusal cannot
-   catch this one: it asks whether *any* archive is in the state directory,
-   not whether *this pair's* archive is, which is deliberate -- the precise
-   question needs the archive hash, and the project does not reimplement it.
+   were found for these roots"* on a container that has synced before, it did
+   not find the archive for this pair -- typically because files were moved
+   by hand, or the wrong ones. That warning is normal on a genuine first sync
+   and on the first sync after `vera clean`, and a red flag otherwise. Answer `q` and run
+   `vera diag sync` before letting it proceed. `vera sync` cannot catch this
+   one itself: it asks whether *any* archive is in the state directory, not
+   whether *this pair's* is.
 
-2. **Every machine has to be migrated, and the one in front of you decides for
-   the other.** The side that starts the sync tells the other side where its
-   state lives, inline on the Unison command, so there is nothing to configure
-   on the far machine -- but its archives still have to be in the right place.
-   Until they are, `vera sync` refuses that container and names the host. In a
-   hub topology this is per node, not per pair.
+2. **Every machine has to be cleaned, each by itself.** The side that starts
+   the sync tells the other side where its state lives, inline on the Unison
+   command, so there is nothing to configure on the far machine -- but it
+   refuses the pair while the far machine still has a plaintext archive of
+   it, and only `vera clean` run *on that machine* removes it. In a hub
+   topology this is per node, not per pair.
 
 3. **An unmounted container's mount point is an ordinary writable
    directory.** Here that fails safe rather than silently: with the container
    unmounted, `~/<name>` is a dangling symlink, so the state path does not
    exist and cannot be created -- nothing is written in the clear. It stays
-   worth knowing if you point `backupdir` or `logfile` somewhere by hand.
+   worth knowing if you
+   point `backupdir` or `logfile` somewhere by hand.
 
-#### The log and the backups are placed separately
+### The log and the backups are placed separately
 
 Relocating the state directory moves the archives and -- because Unison's
 default backup location is inside it -- the backups too. The log is a separate
@@ -583,60 +786,6 @@ reinstated exactly the plaintext record the baseline exists to avoid.
 `logfile` resolves outside the container. It is a warning, not a refusal --
 they are your settings -- and relative values resolve against the state
 directory, so `backupdir = backups` stays inside and does not warn.
-
-#### Extra directories (`-d`) keep plaintext state
-
-A `-d` directory is a plain directory in your home, not a container, so there
-is nowhere inside encryption to put its state and it keeps using `~/.unison`.
-A plaintext index of plaintext content is not a leak of encrypted content, but
-it does mean the policy is per directory rather than global, and that Unison's
-log -- if you re-enable it -- is in the clear for those runs.
-
-### Verify your installation
-
-`vera selftest` confirms a fresh install actually works before you trust
-it with real data. It comes in two tiers.
-
-**Default -- the sync smoke.** Drives a real `vera sync` run in SSD mode
-against a throwaway disk image and asserts the seeded ignore patterns
-(including `.worktrees`, `.git`, `.venv*`, `node_modules`, `__pycache__` and
-`*.pyc`) are honoured while real content transfers, and that no `unison.log`
-is written.
-VeraCrypt is mocked, so this needs no sudo and no encrypted container:
-
-```bash
-vera selftest             # run the live-unison sync smoke, then clean up
-vera selftest --keep      # keep the scratch dir for inspection
-```
-
-It is fully isolated -- only synthetic scratch data is touched, your real
-home and `~/.unison` are never read or modified -- idempotent across
-repeated runs, and needs no sudo. It exits 0 on success.
-
-**`--full` -- the whole-pipeline smoke.** Drives a real
-`vera create` -> `vera mount` -> `vera sync` -> `vera unmount` cycle over
-a throwaway ~10MB encrypted container in an isolated temp `$HOME`
-(password supplied via `--stdin`). This is the tier that actually
-exercises every command in the Quickstart, not just `sync`:
-
-```bash
-sudo -v                   # cache sudo credentials first
-vera selftest --full      # real create/mount/sync/unmount cycle
-```
-
-It needs VeraCrypt, macFUSE, and non-interactive sudo (mount and unmount
-run VeraCrypt under sudo). When any of those is unavailable it **skips
-cleanly (exit 0)** with a message rather than failing -- so it is safe to
-run in a bare `brew install` container, where the default sync smoke
-remains the meaningful check. Like the default tier it is fully isolated
-and cleans up on exit (`--keep` retains the scratch dir).
-
-**Non-interactive passwords.** `vera create --stdin` and
-`vera mount --stdin` read the container password from stdin (one line)
-instead of prompting, forwarding it to VeraCrypt via `--stdin` so it never
-appears in `ps` output or the `-D`/`-E` debug echo. `$VERA_PASSWORD` is an
-environment fallback. These are what let `--full` run unattended; the
-default for both commands remains an interactive prompt.
 
 ## What vera_unison leaves outside the containers
 
@@ -667,11 +816,14 @@ and the same machine can play different roles for different peers:
 
 | Artifact | Initiator | Responder | What it reveals | With this version |
 |---|---|---|---|---|
-| Unison archives (`ar*`, `fp*`) | yes | yes | Every path, size and mtime in the container: a plaintext file index | Inside the container once that container is relocated |
+| Unison archives (`ar*`, `fp*`) for a container | yes | yes | Every path, size and mtime in the container: a plaintext file index, plus the peer | Inside the container once that container is relocated |
+| Unison archives for a `-d` plain directory | yes | yes | Every path in the directory, the peer host and the peer's root | In the state vault (since v3.0.0 a machine with no vault does not sync plain directories) |
 | Unison backups (only if you set `backup`) | yes | yes | Contents of replaced files | Inside the container with the archives, unless `backupdir` points elsewhere (`vera sync` warns) |
-| `unison.log` | yes | no | Every sync action, with full paths | Off in the seeded baseline (`log = false`) |
+| `unison.log` | yes | no | Every sync action, with full paths | Off in the seeded baseline (`log = false`); an old one, in the Unison directory or `$HOME`, is removed by `vera clean` |
+| A dormant Unison directory (`~/Library/Application Support/Unison` while `~/.unison` exists) | yes | yes | Archives and logs from before `~/.unison` took over; Unison never reads it again | Removed by `vera clean` |
+| Archives whose own directory is gone | yes | yes | The old pairing and its file index | Removed by `vera clean` |
 | `vera-sync.prf` | yes | no | Your ignore rules -- and any `ignore = Path {...}` line Unison appended when you pressed `I` at a prompt | Per-container copy inside the container once relocated |
-| `~/.vera-sync/last-sync.*` | yes | no | Container names, peer user/host/port, last-sync times | Unchanged (used by `vera diag sync`) |
+| Sync records (one per container and target) | yes | no | Container names, each target synced with (SSD path or peer user/host/port), last-sync times | Inside the container's state directory, or the state vault for a `-d` directory; never written while that side is in plaintext. An old `~/.vera-sync` from an earlier version is removed by `vera clean` |
 | `~/volume/<name>` | yes | yes | Container names, exact sizes, mtimes | Unchanged -- the file *is* the container |
 | `~/mount/<name>`, `~/<name>` | yes | yes | Container names | Unchanged -- the layout contract |
 | Shell history | yes | no | Your `vera` invocations | Not vera's to manage |
@@ -682,14 +834,19 @@ initiator adds, which is the hub case below.
 
 ### What to do, per role
 
-**On every initiator:**
+**On every machine, whatever its role:**
+
+1. If it syncs plain directories with `-d`, create and mount its state vault
+   (`vera create --vault`, `vera mount`).
+2. Remove its plaintext Unison state with `vera clean` -- see "Upgrading
+   from plaintext Unison state" above and "Cleaning up: `vera clean`" below.
+
+**On every initiator, in addition:**
 
 1. Make sure logging is off. A profile seeded by an older version does not
-   have `log = false`; `vera diag profile` names what yours is missing. Then
-   delete the old log -- see "If you already have a profile" above.
-2. Relocate each container's Unison state into the container -- see
-   "Relocating Unison state into the container" above.
-3. Check the old plaintext `~/.unison/vera-sync.prf` for `ignore = Path {...}`
+   have `log = false`; `vera diag profile` names what yours is missing.
+   `vera clean` removes the old log.
+2. Check the old plaintext `~/.unison/vera-sync.prf` for `ignore = Path {...}`
    lines. Unison writes one each time you press `I` (ignore this path) at a
    reconciliation prompt, and each names a real path inside a container.
    Relocation stops new ones landing there, because the append goes to the
@@ -701,14 +858,15 @@ initiator adds, which is the hub case below.
    grep -n '^ignore = Path' ~/.unison/vera-sync.prf
    ```
 
-**On every responder:** the archives are the residue. A responder's Unison
-state is placed **by whichever machine initiates against it** -- the initiator
-passes the location on the Unison command line -- so a responder is protected
-exactly when every peer that syncs to it is relocated for that container. Its
-owner has no setting on the responder that enforces this today. Migrate the
-responder's archives as part of migrating each initiator that talks to it;
-until both sides are done, `vera sync` refuses the container and names the
-host, rather than letting one side start from an empty archive.
+**On every responder:** the archives are the residue. Run `vera clean` on
+the responder itself; that is the only thing that removes its plaintext
+archives. A responder's Unison state is placed **by whichever machine
+initiates against it** -- the initiator checks the responder's state
+directory and passes that location on the Unison command line. While the
+responder still has a plaintext archive of a pair, `vera sync` on the
+initiator refuses that pair, naming the host. Its owner has no setting on the
+responder that enforces this: an initiator running an older version does not
+check.
 
 **On a hub:** both of the above, once per peer relationship. A hub is usually
 the machine with the most residue, and often not the one you think of as at
@@ -723,39 +881,109 @@ laptop  --vera sync -r-->  desktop  --vera sync -r-->  mini
 (initiator)               (hub)                        (responder)
 ```
 
-- **Laptop (initiator):** log, profile, `~/.vera-sync` cache, and archives
+- **Laptop (initiator):** log, profile, sync records, and archives
   for the laptop-desktop pair. Needs `log = false`, relocation, and the
   `ignore = Path` check.
 - **Desktop (hub):** responder archives for the laptop pair *and* initiator
   log, profile, cache and archives for the desktop-mini pair. Needs
-  everything the laptop needs, and its laptop-pair archives only move when
-  the laptop is relocated, because the laptop is the one that places them.
+  everything the laptop needs. One `vera clean` run on the desktop removes
+  both plaintext sets -- its responder archives for the laptop pair and its
+  initiator archives for the mini pair -- because it works per machine, not
+  per pair.
 - **Mini (responder):** archives only -- no log, no profile, no cache. Needs
-  no logging change at all, but its archives move only when the desktop
-  relocates the desktop-mini pair.
+  no logging change at all, but still needs its own `vera clean` run; the
+  desktop then tells it where its new state lives.
 
 Measured on a real deployment of this shape before relocation, the hub held
 the largest archive footprint of the three, and the pure responder held
 archives and nothing else -- which is the point: securing only the laptop
 secures the least-affected machine.
 
+### Cleaning up: `vera clean`
+
+`vera clean` removes plaintext Unison files on this machine that vera or an
+earlier version of it left behind. Plaintext state is removed, never moved:
+a pair whose archive is removed starts fresh on its next sync. It never runs
+Unison and reads each archive's recorded roots from its header.
+
+```bash
+vera clean --dry-run                         # list everything, classified; change nothing
+vera clean                                   # delete dead residue after one confirmation
+vera clean --retire notes                    # delete a kept directory's plaintext archives
+vera clean --retire ~/home/.unison           # delete one listed stray directory
+vera clean --retire ~/.unison/ar0123abcd     # delete one listed stray archive (with its fp/sc)
+```
+
+It sorts what it finds into four groups:
+
+- **Dead** -- state vera never reads again: a dormant Unison directory
+  (normally `~/Library/Application Support/Unison` once `~/.unison` exists),
+  `unison.log*` in the Unison directory or `$HOME`, `fp*`/`sc*` files with no
+  archive, stale `lk*` locks, `~/.vera-sync` (sync records from before
+  v3.0.0, which named containers and their peers in plaintext), and every
+  plaintext archive vera no longer uses: a container's (on any machine), a
+  plain directory's on a machine that has a state vault (mounted or not),
+  and any whose own directory no longer exists. Deleted after one
+  confirmation (`--yes` skips it). With `--keep`, moved into the vault under
+  `kept/<timestamp>/` instead.
+- **Kept** -- a plain directory's archive on a machine with no state vault.
+  It may be what `vera sync --allow-unvaulted-peer` uses when another machine
+  syncs into this one, so it is listed, not deleted. `--retire <name>`
+  deletes every plaintext archive of that directory. If you later create a
+  vault on this machine, these archives become dead, and those pairs start
+  fresh on their next sync.
+- **Stray** -- `.unison` directories elsewhere under your home directory than
+  the one Unison uses (for example a copy that was synced into a
+  subdirectory), `unison.log*` files below the top level of your home
+  directory, and archives whose directories vera does not manage (for
+  example a pair you sync with Unison yourself). vera never reads them, but a
+  Unison setup of your own looks exactly the same, so they are listed, never
+  deleted by default. Each is shown with what you need to decide, and
+  `--retire <path>`, with the path as listed, deletes exactly that item (an
+  archive with its `fp*`/`sc*`). The search covers all of your home
+  directory except `~/Library` and the Trash, does not follow symlinks and
+  does not enter mounted volumes, so on a large home directory it can take a
+  while.
+- **Report-only** -- outside vera's hands, printed with the commands to deal
+  with them yourself (below).
+
+`--retire <item>` takes exactly what this run's listing prints: a kept
+directory's name or a stray path. It must match exactly one listed item, or
+nothing changes and the run exits 1; it is repeatable, deletes only the named
+items (not the dead residue), and follows the same confirmation, `--yes`,
+`--dry-run` and `--keep` rules. A Unison directory inside a mounted container
+is never scanned or touched.
+
+Deleting unlinks a file; it does not overwrite the blocks, and FileVault is
+the control for that layer. On macOS, deleting also does **not** immediately
+remove the plaintext from local APFS snapshots, which typically keep it for
+around 24 hours. Either wait for them to rotate, or list them with
+`tmutil listlocalsnapshots /` and remove them with
+`sudo tmutil deletelocalsnapshots <date>`, which is machine-wide and gives up
+your local undo window. Whether a Time Machine destination also keeps a copy
+depends on Time Machine's own retention; `vera clean` prints the
+`tmutil isexcluded` check for each Unison directory.
+
+`vera diag sync` also reports a dormant Unison directory, stray
+`unison.log` files and stray Unison state (with the `vera clean --retire`
+command for each), so a machine cannot look clean while keeping them.
+
 ### What stays, by design
 
 - **Container files, mount points and mount symlinks** reveal container
   *names*. That is the layout every command depends on; choose names that are
   not topic-revealing if this matters to you.
-- **`~/.vera-sync/last-sync.*`** names containers and their peer. It is small
-  and diagnostic-only, and removing it would cost `vera diag sync` its
-  fidelity.
-- **`-d` directories** are plain directories, not containers, so their Unison
-  state stays in `~/.unison` (see "Extra directories" above).
+- **`-d` directories** keep their Unison state in the state vault; since
+  v3.0.0 a machine with no vault refuses to sync them (see "The state vault"
+  above). Nothing of theirs stays outside it.
+- **The vault's own file and symlink** (`~/volume/vera-state`,
+  `~/vera-state`) show that the machine has a vault, nothing more.
 - **Operating-system caches** -- macOS QuickLook thumbnails, Spotlight, APFS
   local snapshots, Time Machine -- can retain what you viewed or deleted from
-  a mounted container. They are outside vera's control. Local snapshots
-  typically hold deleted files for around 24 hours; whether a Time Machine
-  destination does is down to Time Machine's own retention.
+  a mounted container. They are outside vera's control; `vera clean` prints
+  the commands for snapshots and Time Machine (see above).
 
-## Behavior notes
+## Troubleshooting
 
 `vera sync` is deliberately conservative: when a layout is ambiguous or a
 side looks wiped, it refuses or skips rather than risk destroying data.
@@ -765,17 +993,36 @@ The cases you may hit:
   `vera sync` probes the remote with `veracrypt --text --list` and skips
   any container that is not currently mounted there. An unmounted
   container looks like an empty directory to Unison, which would otherwise
-  mirror "empty" back and delete your local copy. If the remote has no
-  `veracrypt` on PATH at all, the run aborts. Pass `-X` to bypass when the
-  remote intentionally does not run VeraCrypt.
+  mirror "empty" back and delete your local copy. If the remote's
+  non-interactive ssh shell has no `veracrypt` on its PATH, the remote is
+  treated as having nothing mounted: an info line, every container skipped,
+  `-d` directories still synced. Name a remote plain directory with
+  `--plain-peer <name>`; a remote with no state vault also needs
+  `--allow-unvaulted-peer` to keep its side's Unison state in plaintext,
+  and without it each such name is refused.
 - **`-d` into an unmounted remote mount layer.** `vera sync -d <name>`
-  refuses when remote `$HOME/<name>` is a symlink and `<name>` is not in
-  the remote's currently-mounted container list -- writing there would land
-  bytes in the mount-point host directory that get shadowed once the
+  skips the directory when remote `$HOME/<name>` is a symlink and `<name>` is
+  not in the remote's currently-mounted container list -- writing there would
+  land bytes in the mount-point host directory that get shadowed once the
   container is mounted. The probe does not inspect the link target, so it
-  also fires on unrelated or stale symlinks. Replace the remote symlink
-  with a plain directory, or pass `-X`. When the container *is* mounted,
-  `-d <name>` proceeds and merges into the decrypted layer.
+  also fires on unrelated or stale symlinks (a hand-made
+  `ln -s ~/Documents/notes ~/notes`, or one left by a container you have
+  since retired). Mount the container there, or replace the remote symlink
+  with a plain directory. `--plain-peer <name>` does not get past it: it
+  declares the remote side plain, and a symlink is not (since v3.0.0). When
+  the container *is* mounted, `-d <name>` proceeds and merges into the
+  decrypted layer.
+- **Container into a plain directory needs `--plain-peer`.** A name that is
+  a mounted container here, synced with `-d` into a plain directory on the
+  remote or the SSD, is skipped as
+  `skipped: container to plain needs --plain-peer`: the sync would write
+  decrypted content to an unencrypted directory. Add `--plain-peer <name>`
+  if that is what you want.
+- **State vault not mounted.** A plain (`-d`) directory is skipped with
+  `skipped: state vault not mounted` (or `skipped: remote state vault not
+  mounted`) when that machine has a vault but it is not mounted: its archive
+  may be inside, and syncing without it would bring deleted files back. Run
+  `vera mount` there and sync again. See "The state vault".
 - **Ordinal-drifted SSD mount.** If the SSD remounted as `/Volumes/<SSD> 1`
   (a macOS duplicate-name suffix), `vera sync` hard-refuses rather than
   sync against a stale mount. Eject and remount cleanly, or run
@@ -789,17 +1036,94 @@ The cases you may hit:
   instead of waiting. `vera sync -r` now gives ssh a stderr of its own. If you
   see the error on an older version, `vera sync -q` avoids it by suppressing
   the listing.
-- **Half-migrated Unison state.** For a relocated container, `vera sync`
-  skips the container (`skipped: half-migrated state dir` or
-  `skipped: remote not relocated`) when its state directory holds no archive
-  while the old `~/.unison` location still does, on either side -- syncing
-  against an empty archive would resurrect deletions across the whole tree.
-  Finish the move in "Relocating Unison state into the container". `-X`
-  bypasses the remote half.
+- **Plaintext Unison state is refused (since v3.0.0).** A container or plain
+  directory whose archives are still in the plaintext Unison directory, on
+  either side, is not synced: `vera sync` records
+  `refused: plaintext unison state (<sides>)`, names each side and
+  `vera clean`, and exits non-zero. Run `vera clean` on each listed machine;
+  the pair starts fresh on its next sync. A plain side on a machine with no
+  state vault is refused as `refused: no state vault`, and a container or
+  vault with no state directory as `refused: no state directory` (it was not
+  fully initialized: unmount it and mount it again with `vera mount`), with
+  `on <host>` for the far machine. There is no way to keep a container on
+  plaintext Unison state. A brand-new container, or a new pairing with no
+  archive anywhere, still syncs: its first archive is created in the state
+  directory. Separately, `vera sync` skips the container, exiting non-zero,
+  when it cannot read where the far machine keeps that container's archives
+  (`skipped: remote state probe failed`), where guessing could point the far
+  side at an empty archive. Under `--plain-peer <name>` the far side is a
+  plain directory, so there is no container state to probe; its vault is
+  probed instead. See "Where Unison keeps its state".
 - **Forced recovery is explicit.** `vera sync -F <side>` overwrites the
   losing side unconditionally and makes you type the winning-side keyword
   at a per-volume prompt; it cannot run under `-q`. Use it only after one
-  side has been wiped (see "Recovery" above).
+  side has been wiped (see "Recovery" below).
+
+### Diagnostics: inspect cache vs on-disk state
+
+`vera diag` reads what vera sync recorded after each successful sync
+and compares it against the actual `ar*` archive files in each side's
+resolved Unison archive-dir. The record sits beside the side's Unison
+state -- in the container, or the state vault for a `-d` directory --
+one per target, so with `-r user@host` it compares against that peer's
+record, and otherwise against the most recent one (listing the other
+targets). It is read-only -- it never invokes Unison or vera sync
+-- and is safe to run at any time.
+
+```bash
+vera diag sync                       # all locally-mounted containers, local side only
+vera diag sync personal              # one container
+vera diag sync -r user@host          # add remote-side probe over SSH
+vera diag sync --all -r user@host    # every name with a sync record, both sides
+vera diag profile                    # which baseline entries each profile is missing
+```
+
+The output groups by container and ends with a findings line. "No
+findings" is the healthy state; surfaced findings name the specific
+drift (empty cached hash with archives present on disk, cached hash
+not matching any on-disk archive, mismatched local/remote
+Unison-dirs, etc.) with enough context to act on.
+
+`vera diag sync` also reports each side's placement: `relocated` (in the
+container), `vault` (a plain directory whose state is in the state vault),
+`legacy` (still in the plaintext Unison directory, so `vera sync` refuses it
+until `vera clean` runs there), or `none` (no state directory: unmount and
+mount again). Placement is read from the
+archives themselves, so it works on a machine that only ever receives syncs
+and so keeps no sync records; there the cache comparisons are skipped. It
+also lists residue: a dormant Unison directory and stray `unison.log` files,
+which `vera clean` removes, and stray Unison state elsewhere under your home
+directory, which it only reports (each with the `vera clean --retire`
+command that deletes it).
+
+`vera diag profile` compares the global seed template and each mounted
+container's `vera-sync.prf` against the current baseline and prints the
+exact lines a profile is missing. It writes nothing and always exits 0, and
+an unmounted container is reported as unreadable rather than clean.
+
+### Recovery: forced sync with an explicit winning side
+
+When two roots were previously synced and one side was subsequently
+wiped, Unison's archive will interpret the missing files as deletions
+and propagate them back to the surviving side. `vera sync -F <side>`
+is the recovery path; `<side>` names which side wins (overwrites the
+other):
+
+```bash
+vera sync -F local mySSD             # SSD workflow, local overwrites SSD
+vera sync -F ssd   mySSD             # SSD workflow, SSD overwrites local
+vera sync -F local -r user@host      # SSH workflow, local overwrites remote
+vera sync -F remote -r user@host     # SSH workflow, remote overwrites local
+```
+
+`-F` passes `-ignorearchives -force <winning_root>` to Unison and
+prompts per volume with a FORCED SYNC block naming the winning side,
+losing side, and the effect; the user must type the winning side
+keyword (`local`, `remote`, or `ssd`) to proceed -- typing anything
+else skips the volume. `-F` is incompatible with `-q` (quiet mode)
+by design: the per-volume prompt cannot be suppressed. Use only
+after one side has been wiped; this overwrites the losing side
+unconditionally.
 
 ## What's changed
 

@@ -34,7 +34,7 @@ trap 'rm -rf "$TEST_DIR"' EXIT
 
 H="$TEST_DIR/home"
 BIN="$TEST_DIR/bin"
-mkdir -p "$H/.unison" "$H/volume" "$H/.vera-sync" "$BIN"
+mkdir -p "$H/.unison" "$H/volume" "$BIN"
 
 # veracrypt stub: report 'alpha' mounted, matching the layout built below.
 # Field 4 of `--text --list` is the mount point; the tool takes its basename.
@@ -60,9 +60,11 @@ ln -s "$H/.mounts/beta/beta" "$H/beta"
 : > "$H/volume/beta"
 
 # plaindir: an additional directory (`-d plaindir`), so a plain directory
-# directly under $HOME with a cached tuple and no container file.
-mkdir -p "$H/plaindir"
-: > "$H/.vera-sync/last-sync.plaindir"
+# directly under $HOME with no container file, known from its sync record in
+# the state vault (records live beside the side's unison state).
+mkdir -p "$H/plaindir" "$H/.mounts/vera-state/vera-state" "$H/.mounts/vera-state/.unison/vera-last-sync"
+ln -s "$H/.mounts/vera-state/vera-state" "$H/vera-state"
+: > "$H/.mounts/vera-state/.unison/vera-last-sync/plaindir.0123456789abcdef"
 
 run_diag() {
   PATH="$BIN:$PATH" HOME="$H" UNISON="$H/.unison" \
