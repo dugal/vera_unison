@@ -278,7 +278,7 @@ run_diag2() {
 }
 residue() { awk '/^== residue/ {on=1} on' <<< "$1"; }
 res=$(residue "$(run_diag2)")
-if grep -qF "none (no dormant unison dir, no stray unison.log, no stray unison state)" <<< "$res"; then
+if grep -qF "none (no dormant unison dir, no stray unison.log, no stray unison state, nothing orphaned)" <<< "$res"; then
   pass "no stray state: the none line names it"
 else
   fail "none line missing or misworded"; echo "$res"

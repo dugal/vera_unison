@@ -14,7 +14,11 @@
 #
 #   `--full` -- the WHOLE-PIPELINE smoke. Drives a REAL
 #   create -> mount -> sync -> unmount cycle over a throwaway ~10MB VeraCrypt
-#   container in an isolated temp HOME (password via `vera create/mount --stdin`).
+#   container in an isolated temp HOME (password via `vera create/mount --stdin`),
+#   then remounts it and retires it with `vera delete` (typed confirmation on
+#   stdin), asserting the container file, mount dir and link are gone. The
+#   EXIT trap's hand cleanup is only a fallback for a run that fails first;
+#   `--keep` skips the delete stage.
 #   Requires veracrypt + macFUSE + non-interactive sudo; when any is absent it
 #   SKIPs cleanly (exit 0) so the clean-container release gate and CI stay green.
 #
@@ -68,7 +72,7 @@ source_library() {
 # Source libraries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.1.0"
+VERSION="v3.2.0"
 
 usage() {
   cat <<EOF
@@ -83,15 +87,16 @@ honoured by a live unison run. veracrypt is mocked; no sudo; unattended.
 
 --full (whole-pipeline smoke): drives a REAL vera create -> mount -> sync ->
 unmount cycle over a throwaway ~10MB VeraCrypt container in an isolated temp
-HOME. Requires veracrypt + macFUSE + non-interactive sudo (run 'sudo -v' first
+HOME, then remounts it and retires it with vera delete. Requires veracrypt + macFUSE + non-interactive sudo (run 'sudo -v' first
 to cache credentials); SKIPs cleanly (exit 0) when any is unavailable.
 
 Options:
-  --full       Run the real create/mount/sync/unmount pipeline instead of the
-               mocked sync smoke. SKIPs (exit 0) when veracrypt/macFUSE/sudo
+  --full       Run the real create/mount/sync/unmount/delete pipeline instead
+               of the mocked sync smoke. SKIPs (exit 0) when veracrypt/macFUSE/sudo
                are unavailable.
   --keep       Retain the scratch dir and leave the volume attached (for
-               inspection). Default removes both on exit.
+               inspection); with --full, also skip the vera delete stage.
+               Default removes both on exit.
   -h --help    Print this message and exit 0.
   --version    Print the version and exit 0.
 
@@ -183,6 +188,7 @@ run_full_pipeline() {
   FVOL="vera-selftest-full-$$"
   FMOUNTPT="/Volumes/$FVOL"
   FDEV=""
+  FDELETED=false   # set once the vera delete stage has run (EXIT trap reads it)
   mkdir -p "$FHOME" "$FBIN" "$FUNISON"
 
   # A throwaway password: kept in a shell variable only, forwarded to veracrypt
@@ -212,13 +218,18 @@ MOCK
     if [ "$KEEP" = true ]; then
       echo
       echo "--keep: retained scratch at $FSCRATCH"
-      echo "        (if the container is still mounted, unmount with:"
+      echo "        (vera delete stage skipped; if the container is still mounted, unmount with:"
       echo "         sudo veracrypt --text --dismount \"$FHOME/mount/smoke\")"
       return
     fi
+    # Fallback only: a run that failed before the vera delete stage (or
+    # whose delete failed) leaves the container for hand cleanup. After a
+    # successful vera delete the container is gone and the trap does not act
+    # on it again; it only detaches the SSD image and removes the scratch.
     # Best-effort dismount of OUR container only (never a bare dismount-all,
     # which would tear down the operator's real mounts).
-    if veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke"; then
+    if [ "$FDELETED" != true ] && \
+       veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke"; then
       sudo -n veracrypt --text --dismount "$FHOME/mount/smoke" >/dev/null 2>&1 || true
     fi
     if [ -n "$FDEV" ]; then
@@ -236,7 +247,7 @@ MOCK
     if [ "$1" = "0" ]; then echo "PASS: $2"; else echo "FAIL: $2"; fails=$((fails+1)); fi
   }
 
-  echo "vera selftest --full: driving real create -> mount -> sync -> unmount"
+  echo "vera selftest --full: driving real create -> mount -> sync -> unmount -> delete"
   echo "  scratch HOME: $FHOME"
   echo "  container:    smoke (10M)"
   echo
@@ -326,8 +337,47 @@ MOCK
   fcheck "$([ -f "$CONTAINER_FILE" ] && echo 0 || echo 1)" "container file survives unmount"
   echo
 
+  # --- Stage 5: remount, so the delete stage meets a mounted, synced --------
+  # container (its dismount path and its peer report from real archive
+  # headers both run).
+  if [ "$KEEP" = true ]; then
+    echo "== Stages 5-6: skipped (--keep: vera delete not run; the container is kept for inspection) =="
+    echo
+  else
+    echo "== Stage 5: vera mount --stdin (remount for the delete stage) =="
+    printf '%s\n' "$FPW" | HOME="$FHOME" PATH="$FPATH" "$VERA" mount --stdin
+    rc=$?
+    fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera mount (remount) exited $rc (want 0)"
+    fcheck "$(veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke" && echo 0 || echo 1)" \
+           "container mounted again before delete"
+    echo
+
+    # --- Stage 6: vera delete (typed confirmation on stdin) ----------------
+    # Retires the throwaway container the way an operator would: dismount
+    # (targeted sudo), container file, mount dir, mount symlink. Runs in the
+    # scratch HOME only, so it can never reach the operator's containers.
+    echo "== Stage 6: vera delete smoke (typed confirmation on stdin) =="
+    local del_out
+    del_out="$(printf 'smoke\n' | HOME="$FHOME" PATH="$FPATH" "$VERA" delete smoke 2>&1)"
+    rc=$?
+    printf '%s\n' "$del_out"
+    # A successful delete has removed the container; the EXIT trap must not
+    # act on it again (its hand cleanup is only the fallback for a run that
+    # fails before this stage, or whose delete failed).
+    [ "$rc" -eq 0 ] && FDELETED=true
+    fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera delete exited $rc (want 0)"
+    fcheck "$(printf '%s\n' "$del_out" | grep -qx '  smoke: deleted' && echo 0 || echo 1)" \
+           "delete summary says 'smoke: deleted'"
+    fcheck "$(veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke" && echo 1 || echo 0)" \
+           "container no longer mounted after delete"
+    fcheck "$([ ! -e "$CONTAINER_FILE" ] && echo 0 || echo 1)" "container file gone (\$HOME/volume/smoke)"
+    fcheck "$([ ! -e "$FHOME/mount/smoke" ] && echo 0 || echo 1)" "mount dir gone (\$HOME/mount/smoke)"
+    fcheck "$([ ! -e "$SYMLINK" ] && [ ! -L "$SYMLINK" ] && echo 0 || echo 1)" "mount symlink gone (\$HOME/smoke)"
+    echo
+  fi
+
   if [ "$fails" -eq 0 ]; then
-    echo "All vera selftest --full checks PASS (real create/mount/sync/unmount cycle)."
+    echo "All vera selftest --full checks PASS (real create/mount/sync/unmount/delete cycle)."
     return 0
   else
     echo "vera selftest --full: $fails check(s) FAILED."

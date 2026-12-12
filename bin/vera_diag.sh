@@ -65,8 +65,10 @@ more containers. Records live beside each side's unison state (the
 container's state directory, or the state vault for a plain directory),
 one per sync target; with -r the record for that peer is compared,
 otherwise the most recent. Read-only. Ends with this node's residue outside the
-unison directories in use: a dormant unison directory and stray
-unison.log files ('vera clean' removes them).
+unison directories in use: a dormant unison directory, stray
+unison.log files, and what a container or plain -d directory removed by
+hand left behind (a dangling link, an empty mount dir, archives in the
+mounted state vault) -- 'vera clean' removes them.
 
 Options:
   -r <host>   Also probe the remote side via SSH.
@@ -100,7 +102,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.1.0"
+VERSION="v3.2.0"
 
 # List ar* files in a unison-dir as "<name>\t<bytes>\t<ISO-mtime>" lines.
 # Local form. Empty output if dir missing or no archives.
@@ -784,16 +786,38 @@ cmd_profile() {
 # "relocated everywhere" while still holding them. It also reports stray unison
 # state: `.unison` dirs nothing reads and unison.log* below $HOME's top level
 # (stray_unison_state), report-only, with the per-path `vera clean
-# --retire` hint. Local only.
+# --retire` hint. It also lists the orphaned leftovers vera clean deletes
+# (vera_orphans). Local only.
 print_residue_diag() {
-  local dormant logs stray f kind p first l
+  local dormant logs stray orphans f kind p first l
+  local o_class o_name o_path o_root o_peer o_note label
   dormant=$(dormant_unison_dir)
   logs=$(stray_unison_logs)
   stray=$(stray_unison_state)
+  orphans=$(vera_orphans "$HOME")
   echo "== residue (this node) =="
-  if [ -z "$dormant" ] && [ -z "$logs" ] && [ -z "$stray" ]; then
-    printf '  %-24s %s\n' "residue" "none (no dormant unison dir, no stray unison.log, no stray unison state)"
+  if [ -z "$dormant" ] && [ -z "$logs" ] && [ -z "$stray" ] && [ -z "$orphans" ]; then
+    printf '  %-24s %s\n' "residue" "none (no dormant unison dir, no stray unison.log, no stray unison state, nothing orphaned)"
     return 0
+  fi
+  # Orphaned leftovers of a container or plain -d directory that is
+  # gone, from vera_orphans, on the facts line vera clean prints
+  # (orphan_reason).
+  while IFS="$(printf '\t')" read -r o_class o_name o_path o_root o_peer o_note; do
+    [ -n "$o_class" ] || continue
+    case "$o_class" in
+      dangling-symlink)  label="orphaned link" ;;
+      empty-mount-dir)   label="orphaned mount dir" ;;
+      vault-archive-*)   label="orphaned vault archive" ;;
+      root-may-return)   label="vault archive" ;;
+      vault-not-mounted) label="vault not inspected" ;;
+      *)                 label="$o_class" ;;
+    esac
+    printf '  %-24s %s\n' "$label" "$o_path"
+    printf '  %-24s %s\n' "" "$(orphan_reason "$o_class" "$o_name" "$o_path" "$o_root" "$o_peer" "$o_note")"
+  done <<< "$orphans"
+  if grep -q '^dangling-symlink\|^empty-mount-dir\|^vault-archive-' <<< "$orphans"; then
+    echo "  - orphaned: remove with 'vera clean' (dry run first: 'vera clean --dry-run')"
   fi
   if [ -n "$dormant" ]; then
     printf '  %-24s %s\n' "dormant unison dir" "$dormant ($(archive_count "$dormant") archive(s)) -- never read while ~/.unison exists"

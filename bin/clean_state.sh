@@ -3,8 +3,9 @@
 # clean_state.sh
 #
 # Purpose:
-#   `vera clean` (reclassified for v3.1.0). Removes vera's
-#   own plaintext unison residue on this node. Plaintext unison state is
+#   `vera clean` (reclassified for v3.1.0; orphaned class
+#   added later). Removes vera's own dead residue on this node, plaintext or in
+#   the state vault. Plaintext unison state is
 #   removed, never moved: since v3.0.0 `vera sync` refuses every side whose
 #   state is not in encrypted storage, with one exception -- a plain side on
 #   a node with no state vault, which `vera sync --allow-unvaulted-peer` on
@@ -29,6 +30,17 @@
 #                         vault (mounted or not -- as `vera sync` decides),
 #                         where a plain side's state belongs in the vault;
 #                       - a local root that is provably gone.
+#   orphaned       -- dead too, deleted under the same confirmation:
+#                     what a container or plain `-d` directory removed by
+#                     hand leaves behind, as vera_orphans (lib/common.sh,
+#                     shared with `vera delete`) reports it -- a dangling
+#                     $HOME/<name> mount symlink, an empty $HOME/mount/<name>,
+#                     and archives (with their fp*/sc*/lk*) in the MOUNTED
+#                     vault's state dir whose own root is provably gone. The
+#                     only place vera clean reads or deletes inside the vault.
+#                     An archive whose root may return is listed and never
+#                     deleted; with the vault unmounted the listing says its
+#                     archives were not inspected.
 #   kept           -- an ar* whose plain-directory root vera syncs, on a node
 #                     with NO state vault: it may serve `vera sync
 #                     --allow-unvaulted-peer` from the other node. Listed by
@@ -73,15 +85,17 @@
 usage() {
   cat <<EOF
 Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep] [--retire <item>...] [-h|--help]
-  Remove vera's own plaintext unison residue on this node. Lists every item,
-  classified, then deletes dead residue after one confirmation. Plaintext
+  Remove vera's own dead residue on this node, plaintext or in the state
+  vault. Lists every item, classified, then deletes dead and orphaned
+  residue after one confirmation. Plaintext
   unison state is removed, never moved; a pair whose archive is removed
   starts fresh on its next sync.
 
   --dry-run        List the classification and exit; change nothing.
   --yes            Do not prompt (unattended).
-  --keep           Move dead (or --retire'd) residue into the state vault
-                   (<vault>/kept/<timestamp>/) instead of deleting it.
+  --keep           Move dead and orphaned (or --retire'd) residue into the
+                   state vault (<vault>/kept/<timestamp>/) instead of
+                   deleting it.
                    Needs the vault mounted ('vera create --vault', 'vera mount').
   --retire <item>  Delete exactly one listed item and nothing else (and not
                    the dead residue): <item> is what this run's listing
@@ -101,6 +115,14 @@ Usage: ${VERA_PROG:-$0} [--dry-run] [--yes] [--keep] [--retire <item>...] [-h|--
                       a container root's (any node), a plain directory's on
                       a node with a state vault (mounted or not), and any
                       whose local root is provably gone
+    orphaned          deleted with the dead residue: what a container or a
+                      plain -d directory removed by hand leaves behind -- a
+                      dangling ~/<name> link, an empty ~/mount/<name>, and
+                      archives in the mounted state vault whose root is
+                      provably gone (an archive whose root may return, e.g.
+                      on a detached volume, is listed and never deleted).
+                      The vault is read only while mounted; otherwise the
+                      listing says it was not inspected
     kept              a plain directory's archive on a node with no state
                       vault: it may serve 'vera sync --allow-unvaulted-peer'
                       from the other node -- delete with --retire <name>
@@ -142,7 +164,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.1.0"
+VERSION="v3.2.0"
 
 # An archive not written for this many days is marked as not synced lately.
 STALE_DAYS=90
@@ -184,102 +206,12 @@ unison_running() {
   pgrep -x unison >/dev/null 2>&1
 }
 
-# True when <dir> holds a container file named <name> (no extension or any).
-container_file_in() {
-  local dir="$1" name="$2" f
-  [ -f "$dir/$name" ] && return 0
-  for f in "$dir/$name".*; do [ -f "$f" ] && return 0; done
-  return 1
-}
-
-# The local veracrypt mount points (last field of each listing line).
+# The local veracrypt mount points; the shared sorting helpers in
+# lib/common.sh (inside_mount, root_is_container) read VC_MPS.
 VC_MPS=()
-while IFS= read -r _line; do
-  # shellcheck disable=SC2086
-  set -- $_line
-  [ $# -ge 4 ] && VC_MPS+=("${!#}")
-done < <(veracrypt --text --list 2>/dev/null)
-set --
-
-# True when <path> (existing) resolves inside a mounted veracrypt container.
-inside_mount() {
-  local real mp mreal
-  real=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
-  for mp in ${VC_MPS+"${VC_MPS[@]}"}; do
-    mreal=$(cd -P "$mp" 2>/dev/null && pwd -P) || continue
-    case "$real" in "$mreal"|"$mreal"/*) return 0 ;; esac
-  done
-  return 1
-}
-
-# True when <root> is a container root: inside a mounted container, or
-# container-shaped -- <base>/<mountdir>/<name>/<name> -- with the layout
-# `vera mount` creates (mount dir named `mount`) or a known container of
-# that name ($HOME/<name> link, or a container file under <base>/volume or
-# $HOME/volume). Mounted or not: v3 never uses plaintext state for either.
-root_is_container() {
-  local root="$1" leaf parent mdir base
-  [ -d "$root" ] && inside_mount "$root" && return 0
-  leaf=$(basename "$root"); parent=$(dirname "$root")
-  [ "$leaf" = "$(basename "$parent")" ] || return 1
-  mdir=$(dirname "$parent"); base=$(dirname "$mdir")
-  [ "$(basename "$mdir")" = mount ] && return 0
-  [ -L "$HOME/$leaf" ] && return 0
-  container_file_in "$base/volume" "$leaf" && return 0
-  container_file_in "$HOME/volume" "$leaf" && return 0
-  return 1
-}
-
-# For a root that does not exist: print why it may come back and return 0,
-# or return 1 when vera can rule that out (the root is provably gone).
-root_may_return() {
-  local root="$1" v top
-  case "$root" in
-    /*) ;;
-    *) echo "root is not an absolute path"; return 0 ;;
-  esac
-  case "$root" in
-    /Volumes/*)
-      v="${root#/Volumes/}"; v="/Volumes/${v%%/*}"
-      [ -d "$v" ] || { echo "volume $v is not attached"; return 0; } ;;
-  esac
-  case "$root" in
-    "$HOME"/Library/CloudStorage/*|"$HOME_REAL"/Library/CloudStorage/*)
-      echo "cloud storage may be offline"; return 0 ;;
-  esac
-  top="${root#/}"; top="/${top%%/*}"
-  [ -d "$top" ] || { echo "$top is not present"; return 0; }
-  return 1
-}
-
-# Print the name under which vera syncs the plain-directory root <root>, or
-# return 1 when vera does not manage it: $HOME/<name> itself, the target of
-# a $HOME/<name> symlink (a `-d` name that links elsewhere), or an SSD's
-# /Volumes/<ssd>/<name>. A link into cloud storage is matched on its target
-# text, never resolved (resolving a cloud-storage path can stall).
-managed_root_name() {
-  local root="$1" e t r rest
-  case "$root" in
-    "$HOME_REAL"/*/*|"$HOME"/*/*) ;;
-    "$HOME_REAL"/?*) printf '%s\n' "${root#"$HOME_REAL"/}"; return 0 ;;
-    "$HOME"/?*)      printf '%s\n' "${root#"$HOME"/}"; return 0 ;;
-  esac
-  case "$root" in
-    /Volumes/*/*)
-      rest="${root#/Volumes/}"; rest="${rest#*/}"
-      case "$rest" in */*|"") ;; *) printf '%s\n' "$rest"; return 0 ;; esac ;;
-  esac
-  for e in "$HOME"/* "$HOME"/.[!.]*; do
-    [ -L "$e" ] || continue
-    t=$(readlink "$e") || continue
-    case "$t" in /*) ;; *) t="$HOME_REAL/$t" ;; esac
-    if [ "$t" = "$root" ]; then basename "$e"; return 0; fi
-    case "$t" in */Library/CloudStorage/*) continue ;; esac
-    r=$(cd -P "$e" 2>/dev/null && pwd -P) || continue
-    if [ "$r" = "$root" ]; then basename "$e"; return 0; fi
-  done
-  return 1
-}
+while IFS= read -r _mp; do
+  [ -n "$_mp" ] && VC_MPS+=("$_mp")
+done < <(vc_local_mountpoints)
 
 # The state vault. Classification keys on whether this node HAS one
 # -- mounted or not, as `vera sync` decides -- never on whether it is
@@ -431,6 +363,45 @@ uniq_lines() { awk '!seen[$0]++'; }
 KNAMES=()
 while IFS= read -r l; do [ -n "$l" ] && KNAMES+=("$l"); done \
   < <(for x in ${KEPT_NAME+"${KEPT_NAME[@]}"}; do printf '%s\n' "$x"; done | uniq_lines)
+
+# Orphaned: what a container or plain -d directory removed by hand
+# leaves behind, from the shared detection routine (vera_orphans, also used by
+# `vera delete`). Never re-detected here. Parallel arrays: kind
+# (link|mountdir|file), path, reason, and the vera_orphans path the item was
+# found under (re-checked at deletion time). An archive whose root may return
+# is listed, never deleted; an unmounted vault is listed as not inspected.
+ORPH_KIND=(); ORPH_PATH=(); ORPH_WHY=(); ORPH_KEY=()
+ORPH_LEFT=()
+ORPH_VAULT_NOTE=""
+add_orphan() { ORPH_KIND+=("$1"); ORPH_PATH+=("$2"); ORPH_WHY+=("$3"); ORPH_KEY+=("$4"); }
+ORPHANS=$(vera_orphans "$HOME")
+TAB=$(printf '\t')
+while IFS="$TAB" read -r o_class o_name o_path o_root o_peer o_note; do
+  [ -n "$o_class" ] || continue
+  case "$o_class" in
+    dangling-symlink|empty-mount-dir)
+      o_kind=link; [ "$o_class" = empty-mount-dir ] && o_kind=mountdir
+      add_orphan "$o_kind" "$o_path" \
+        "$(orphan_reason "$o_class" "$o_name" "$o_path" "$o_root" "$o_peer" "$o_note")" "$o_path" ;;
+    vault-archive-gone-container|vault-archive-gone-plain)
+      o_dir=$(dirname "$o_path"); o_b=$(basename "$o_path"); o_hash="${o_b#ar}"
+      add_orphan file "$o_path" \
+        "$(orphan_reason "$o_class" "$o_name" "$o_path" "$o_root" "$o_peer" "$o_note")" "$o_path"
+      for o_p in fp sc lk; do
+        [ -f "$o_dir/$o_p$o_hash" ] && add_orphan file "$o_dir/$o_p$o_hash" "travels with ar$o_hash" "$o_path"
+      done ;;
+    root-may-return)
+      ORPH_LEFT+=("$o_path  $(orphan_reason "$o_class" "$o_name" "$o_path" "$o_root" "$o_peer" "$o_note")") ;;
+    vault-not-mounted)
+      ORPH_VAULT_NOTE="$o_note" ;;
+  esac
+done <<< "$ORPHANS"
+
+# True when <path> is still reported by vera_orphans <current output> under a
+# deletable class.
+still_orphan() {  # <current vera_orphans output> <path>
+  awk -F'\t' -v p="$2" '$3 == p && ($1 == "dangling-symlink" || $1 == "empty-mount-dir" || $1 ~ /^vault-archive-gone-/) {f=1} END {exit !f}' <<< "$1"
+}
 
 # Stray unison state: report-only, never dead. Parallel arrays of
 # kind (dir|log) and resolved path.
@@ -599,6 +570,27 @@ else
     done
   fi
   echo
+  if [ "$KEEP" = true ]; then
+    echo "Orphaned (left by a container or plain -d directory that is gone; moved into the state vault after confirmation, --keep):"
+  else
+    echo "Orphaned (left by a container or plain -d directory that is gone; deleted after confirmation):"
+  fi
+  if [ ${#ORPH_PATH[@]} -eq 0 ] && [ ${#ORPH_LEFT[@]} -eq 0 ] && [ -z "$ORPH_VAULT_NOTE" ]; then
+    echo "  none"
+  else
+    [ ${#ORPH_PATH[@]} -eq 0 ] && echo "  none to delete"
+    for i in ${ORPH_PATH+"${!ORPH_PATH[@]}"}; do
+      echo "  ${ORPH_KIND[i]}  ${ORPH_PATH[i]}"
+      echo "        ${ORPH_WHY[i]}"
+    done
+    for l in ${ORPH_LEFT+"${ORPH_LEFT[@]}"}; do
+      echo "  archive  $l"
+    done
+    if [ -n "$ORPH_VAULT_NOTE" ]; then
+      echo "  vault not inspected: $ORPH_VAULT_NOTE. Mount it ('vera mount') and re-run to check it."
+    fi
+  fi
+  echo
   echo "Kept (plain directories, no state vault here; may serve 'vera sync --allow-unvaulted-peer'):"
   if [ ${#KNAMES[@]} -eq 0 ]; then echo "  none"; else
     for n in "${KNAMES[@]}"; do
@@ -649,7 +641,7 @@ echo
 if [ ${#RETIRE[@]} -gt 0 ]; then
   TARGET_COUNT=${#RT_PATH[@]}
 else
-  TARGET_COUNT=${#DEAD_PATH[@]}
+  TARGET_COUNT=$(( ${#DEAD_PATH[@]} + ${#ORPH_PATH[@]} ))
 fi
 if [ "$KEEP" = true ]; then VERB="moved into the state vault"; else VERB="deleted"; fi
 
@@ -694,15 +686,33 @@ if [ "$KEEP" = true ]; then
   fi
 fi
 
-# Remove (or keep) one item. Args: kind path
+# Remove (or keep) one item. Args: kind path. Kinds: dir, file, link (a
+# symlink, never followed), mountdir (an empty directory, removed only while
+# empty).
 remove_item() {
-  local kind="$1" p="$2" dest
+  local kind="$1" p="$2" dest t
   if [ "$KEEP" != true ]; then
-    if [ "$kind" = dir ]; then rm -rf -- "$p"; else rm -f -- "$p"; fi
+    case "$kind" in
+      dir)      rm -rf -- "$p" ;;
+      mountdir) rmdir -- "$p" ;;
+      *)        rm -f -- "$p" ;;
+    esac
     return
   fi
   dest="$KEEP_DEST$p"
   mkdir -p "$(dirname "$dest")" || return 1
+  case "$kind" in
+    link)
+      t=$(readlink "$p") || return 1
+      ln -s "$t" "$dest" || return 1
+      [ "$(readlink "$dest")" = "$t" ] || { error_msg "kept copy of '$p' differs; original left in place"; return 1; }
+      rm -f -- "$p"
+      return ;;
+    mountdir)
+      mkdir -p "$dest" || return 1
+      rmdir -- "$p"
+      return ;;
+  esac
   cp -Rp "$p" "$dest" || return 1
   if [ "$kind" = dir ]; then
     diff -rq "$p" "$dest" >/dev/null || { error_msg "kept copy of '$p' differs; original left in place"; return 1; }
@@ -751,6 +761,25 @@ else
       if remove_item file "$p"; then done_n=$((done_n + 1)); else FAILED=1; fi
     fi
   done
+  # Orphaned: re-checked at deletion time against one fresh
+  # vera_orphans run -- an item whose finding is gone (the container file
+  # came back, the root reappeared) is left in place.
+  if [ ${#ORPH_PATH[@]} -gt 0 ]; then
+    ORPHANS_NOW=$(vera_orphans "$HOME")
+    for i in "${!ORPH_PATH[@]}"; do
+      p="${ORPH_PATH[i]}"
+      if ! still_orphan "$ORPHANS_NOW" "${ORPH_KEY[i]}"; then
+        warn_msg "'$p' is no longer orphaned; left in place."
+        FAILED=1; continue
+      fi
+      case "${ORPH_KIND[i]}" in
+        link)     [ -L "$p" ] || continue ;;
+        mountdir) [ -d "$p" ] && [ ! -L "$p" ] || continue ;;
+        *)        [ -e "$p" ] || continue ;;
+      esac
+      if remove_item "${ORPH_KIND[i]}" "$p"; then done_n=$((done_n + 1)); else FAILED=1; fi
+    done
+  fi
 fi
 
 if [ "$KEEP" = true ]; then

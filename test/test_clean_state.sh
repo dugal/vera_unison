@@ -391,7 +391,7 @@ fi
 run_clean --yes >/dev/null
 rm -rf "$H/proj/.unison"   # stray state: report-only, never removed by a plain run
 res=$(awk '/^== residue/ {on=1} on' <<< "$(run_diag)")
-grep -qF "none (no dormant unison dir, no stray unison.log, no stray unison state)" <<< "$res" \
+grep -qF "none (no dormant unison dir, no stray unison.log, no stray unison state, nothing orphaned)" <<< "$res" \
   && pass "diag reports residue, and none after vera clean" || fail "diag after clean: $res"
 
 if [ "$FAILED" -ne 0 ]; then

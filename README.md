@@ -4,7 +4,7 @@
 
 vera_unison is a set of macOS shell tools for keeping encrypted
 home-directory data in sync between machines without trusting a cloud
-service. A single `vera` command creates and mounts VeraCrypt
+service. A single `vera` command creates, mounts and retires VeraCrypt
 containers, syncs directories into them with Unison, and diagnoses or
 smoke-tests the result. There are two ways to deploy it: with the
 containers on a portable SSD that travels between machines, or with the
@@ -106,12 +106,13 @@ repeated runs, and needs no sudo. It exits 0 on success.
 **`--full` -- the whole-pipeline smoke.** Drives a real
 `vera create` -> `vera mount` -> `vera sync` -> `vera unmount` cycle over
 a throwaway ~10MB encrypted container in an isolated temp `$HOME`
-(password supplied via `--stdin`). This is the tier that actually
+(password supplied via `--stdin`), then remounts it and retires it with
+`vera delete` (typed confirmation on stdin). This is the tier that actually
 exercises every command in the Quickstart, not just `sync`:
 
 ```bash
 sudo -v                   # cache sudo credentials first
-vera selftest --full      # real create/mount/sync/unmount cycle
+vera selftest --full      # real create/mount/sync/unmount/delete cycle
 ```
 
 It needs VeraCrypt, macFUSE, and non-interactive sudo (mount and unmount
@@ -137,15 +138,16 @@ default for both commands remains an interactive prompt.
 | `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
 | `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
 | `vera diag` | Read-only diagnostics: `sync` compares vera sync's last-sync record for each target against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
-| `vera clean` | Remove vera's own leftover plaintext Unison files on this machine: deletes the state vera never reads again, after one confirmation, and never moves state anywhere (see "Cleaning up: `vera clean`") |
-| `vera selftest` | Live-Unison sync smoke: drive a real sync on a throwaway volume and assert the seeded ignores are honoured (isolated, idempotent, no sudo). `--full` runs the whole create/mount/sync/unmount pipeline over a real encrypted container (needs VeraCrypt + macFUSE + sudo) |
+| `vera clean` | Remove vera's own dead residue on this machine, plaintext or in the state vault: deletes the state vera never reads again and what a container or `-d` directory removed by hand left behind, after one confirmation, and never moves state anywhere (see "Cleaning up: `vera clean`") |
+| `vera delete` | Retire containers on this machine: dismount each named container, delete its container file, its mount directory, its `~/<name>` link and its archives in the state vault, and report what the other side of each pairing still holds. Every name is checked first, and you must type every name to confirm; `-i` offers one at a time, `--dry-run` shows what would happen (see "Retiring a container: `vera delete`") |
+| `vera selftest` | Live-Unison sync smoke: drive a real sync on a throwaway volume and assert the seeded ignores are honoured (isolated, idempotent, no sudo). `--full` runs the whole create/mount/sync/unmount/delete pipeline over a real encrypted container (needs VeraCrypt + macFUSE + sudo) |
 
 `vera <subcommand>` is the only command form. The pre-v2.0.0 flat names
 (`vera-create`, `vera-mount`, `vera-unmount`, `vera-sync`, `vera-diag`,
 `vera-selftest`) were removed in v3.0.0: replace each `vera-<name>` with
 `vera <name>` in scripts and shell aliases.
 
-`vera create`, `mount`, `unmount` and `sync` take `--debug` (print each
+`vera create`, `mount`, `unmount`, `sync` and `delete` take `--debug` (print each
 command, then run it) and `--dry-run` (print each command, run nothing).
 The two cannot be combined. They replace `-D` and `-E`,
 which were removed in v3.0.0 and now exit 1 naming the replacement.
@@ -899,10 +901,53 @@ the largest archive footprint of the three, and the pure responder held
 archives and nothing else -- which is the point: securing only the laptop
 secures the least-affected machine.
 
+### Retiring a container: `vera delete`
+
+```bash
+vera delete --dry-run oldproj        # list what would be deleted; changes nothing
+vera delete oldproj scratch          # delete both after you type both names
+vera delete -i                       # offer each container in ~/volume/ in turn
+```
+
+`vera delete` works on this machine only (`~/volume`, `~/mount`, `~/<name>`)
+and never touches another machine or an SSD. Every name must have a
+container file in `~/volume/`; if any does not, nothing happens. You see one
+listing of everything that will go, then type every name (any order) to
+confirm; anything else aborts with nothing changed, and there is no flag to
+skip this. For each name, in order: the container is dismounted if mounted,
+then its container file, its `~/mount/<name>` directory, and `~/<name>`
+(only if that is the link into the mount; anything else there is reported
+and left) are deleted. If a container cannot be dismounted (files held
+open), that name is skipped with nothing of it removed, the others go
+ahead, and the command exits 1.
+
+With `-i`, containers are offered one at a time, each with its own listing:
+type its name to delete it, or press Enter to skip it (a skip is not a
+failure). With no names, `-i` offers every container in `~/volume/` except
+the state vault, which is offered only when named.
+
+For a mounted container the listing also shows what the other side of each
+of its pairings still holds, read from the container's own Unison archives:
+a container peer keeps its archive in that container, a plain peer in its
+state vault. When both sides are on this machine (a container synced to a
+local SSD or plain directory), both sides' state is in the container, so the
+listing says that side's state goes with it. `vera delete` does not touch the
+peer; it starts fresh if the same name is ever synced again.
+
+`vera delete vera-state` retires the state vault, and with it every plain
+(`-d`) directory's Unison state on this machine at once: each of those pairs
+starts fresh, the vault's `kept/` area goes too, and `vera sync` refuses
+plain directories here until you run `vera create --vault` again. Container
+state is unaffected, and other mounted containers stay mounted. The listing
+says all this before you type `vera-state`. Named with other containers, the
+vault always goes last, even if an earlier name failed.
+
 ### Cleaning up: `vera clean`
 
-`vera clean` removes plaintext Unison files on this machine that vera or an
-earlier version of it left behind. Plaintext state is removed, never moved:
+`vera clean` removes vera's own dead residue on this machine, plaintext or
+in the state vault: plaintext Unison files that vera or an earlier version
+of it left behind, and what a container or `-d` directory you removed by
+hand left behind. Plaintext state is removed, never moved:
 a pair whose archive is removed starts fresh on its next sync. It never runs
 Unison and reads each archive's recorded roots from its header.
 
@@ -914,7 +959,7 @@ vera clean --retire ~/home/.unison           # delete one listed stray directory
 vera clean --retire ~/.unison/ar0123abcd     # delete one listed stray archive (with its fp/sc)
 ```
 
-It sorts what it finds into four groups:
+It sorts what it finds into five groups:
 
 - **Dead** -- state vera never reads again: a dormant Unison directory
   (normally `~/Library/Application Support/Unison` once `~/.unison` exists),
@@ -926,6 +971,15 @@ It sorts what it finds into four groups:
   and any whose own directory no longer exists. Deleted after one
   confirmation (`--yes` skips it). With `--keep`, moved into the vault under
   `kept/<timestamp>/` instead.
+- **Orphaned** -- what a container or `-d` directory removed by hand leaves
+  behind: a dangling `~/<name>` link into `~/mount/<name>`, an empty
+  `~/mount/<name>`, and archives in the state vault whose directory no
+  longer exists. Deleted with the dead residue, under the same confirmation,
+  `--yes`, `--dry-run` and `--keep`. The vault is read only while it is
+  mounted; otherwise the listing says it was not inspected. An archive whose
+  directory may come back (for example on a detached SSD) is listed and
+  never deleted. To retire a `-d` directory you no longer sync, delete or
+  move the directory, then run `vera clean`.
 - **Kept** -- a plain directory's archive on a machine with no state vault.
   It may be what `vera sync --allow-unvaulted-peer` uses when another machine
   syncs into this one, so it is listed, not deleted. `--retire <name>`

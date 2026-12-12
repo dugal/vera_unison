@@ -621,6 +621,39 @@ else
   fail "--keep (rc=$rc, kept=$kept): $o"
 fi
 
+#############################################################################
+# 11. A node that just lost its vault to `vera delete vera-state`:
+#     sync refuses plain sides with the no-vault message, and clean applies
+#     the no-vault rule (plain-side plaintext archives kept). The vault is
+#     deleted unmounted here: this veracrypt mock's dismount does not empty
+#     the mount point the way a real one does.
+#############################################################################
+clean_setup; vault_unmounted
+rm -rf "$H/mount/vera-state/vera-state" "$VSTATE"
+o=$(printf 'vera-state\n' | PATH="$BIN:$PATH" HOME="$H" "$PROJECT_ROOT/bin/delete_veracrypt.sh" vera-state 2>&1); rc=$?
+if [ "$rc" -eq 0 ] && [ ! -e "$H/volume/vera-state" ] && [ ! -L "$H/vera-state" ] \
+   && [ ! -e "$H/mount/vera-state" ] && [ -L "$H/box" ] && [ -f "$H/volume/box.hc" ]; then
+  pass "vera delete vera-state: vault gone, the box container untouched"
+else
+  fail "vera delete vera-state (rc=$rc): $o"
+fi
+o=$(MOCK_KIND=dir MOCK_VAULT=link run_sync --dry-run -r user@peer -d home); rc=$?
+if [ "$rc" -ne 0 ] && [ -z "$(unison_lines "$o" home)" ] \
+   && summary_line "$o" home | grep -qF "refused: no state vault" \
+   && grep -qF "this node has no state vault" <<< "$o" && grep -qF "vera create --vault" <<< "$o"; then
+  pass "after vault delete: vera sync -d refuses with the no-vault message"
+else
+  fail "sync after vault delete (rc=$rc): $o"
+fi
+o=$(run_clean --dry-run); rc=$?
+kept=$(sed -n '/^Kept/,/^$/p' <<< "$o")
+if [ "$rc" -eq 0 ] && grep -q "^  home$" <<< "$kept" && grep -qF "$H/.unison/arAAAAhome" <<< "$kept" \
+   && grep -qF "$H/.unison/arCCCCssd2" <<< "$kept" && ! grep -qF "arDDDDbox" <<< "$kept"; then
+  pass "after vault delete: vera clean --dry-run keeps plain-side archives (no-vault rule)"
+else
+  fail "clean after vault delete (rc=$rc): $o"
+fi
+
 if [ "$FAILED" -eq 0 ]; then
   echo "Test passed: state vault lifecycle, placement and migration."
   exit 0

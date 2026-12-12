@@ -91,7 +91,7 @@ GITHUB_REPO := $(shell git remote get-url github 2>/dev/null | sed -E 's|^[^@/]+
 GITHUB_PUBLISHER_TAP := $(shell publish-config github.publisher_tap 2>/dev/null)
 PUBLIC_TARGET        := $(or $(GITHUB_PUBLISHER_TAP),$(filter github,$(BACKEND) $(PROMOTE_PRODUCTION)))
 
-# Source files staged into the tarball. The build: step inlines the seven
+# Source files staged into the tarball. The build: step inlines the eight
 # implementation scripts into $(LIBEXECDIR) and stages the dispatcher
 # into $(BINDIR); $(TARBALL): build below ensures they exist before
 # the recipe copies them in.
@@ -383,7 +383,7 @@ verify-publish:
 
 # --- Preserved targets (pre-schema-1) ---
 
-# The seven implementation scripts are inlined into
+# The eight implementation scripts are inlined into
 # $(LIBEXECDIR) under bare subcommand names; $(BINDIR) carries only the vera
 # dispatcher (copied verbatim -- it does not source lib/common.sh, so no
 # inline-lib pass is needed). The six vera-* compatibility shims were removed
@@ -397,9 +397,10 @@ build: stamp
 	scripts/inline-lib bin/vera_diag.sh          lib/common.sh > $(LIBEXECDIR)/diag
 	scripts/inline-lib bin/selftest_veracrypt.sh lib/common.sh > $(LIBEXECDIR)/selftest
 	scripts/inline-lib bin/clean_state.sh        lib/common.sh > $(LIBEXECDIR)/clean
+	scripts/inline-lib bin/delete_veracrypt.sh   lib/common.sh > $(LIBEXECDIR)/delete
 	cp bin/ssh_private_stderr.sh $(LIBEXECDIR)/ssh-private-stderr
 	cp bin/vera $(BINDIR)/
-	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/clean $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera
+	chmod +x $(LIBEXECDIR)/create $(LIBEXECDIR)/mount $(LIBEXECDIR)/unmount $(LIBEXECDIR)/sync $(LIBEXECDIR)/diag $(LIBEXECDIR)/selftest $(LIBEXECDIR)/clean $(LIBEXECDIR)/delete $(LIBEXECDIR)/ssh-private-stderr $(BINDIR)/vera
 
 $(TEST_ENV):
 	echo "#!/bin/bash" > $(TEST_ENV)

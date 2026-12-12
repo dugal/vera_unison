@@ -1198,6 +1198,304 @@ archive_header_roots() {
   printf '%s\n' "$rh" "$rp" "$h1" "$p1" "$h2" "$p2"
 }
 
+# ---------------------------------------------------------------------------
+# Residue sorting helpers and orphan detection
+# ---------------------------------------------------------------------------
+#
+# Shared by `vera clean` (bin/clean_state.sh) and `vera delete`. The sorting
+# helpers moved here unchanged from clean_state.sh; they key on $HOME, and on
+# $HOME_REAL when the caller has set it (computed otherwise).
+
+# $HOME with symlinks resolved: the caller's $HOME_REAL when set.
+vera_home_real() {
+  if [ -n "${HOME_REAL:-}" ]; then
+    printf '%s\n' "$HOME_REAL"
+  else
+    (cd -P "$HOME" 2>/dev/null && pwd -P) || printf '%s\n' "$HOME"
+  fi
+}
+
+# The local veracrypt mount points, one per line (the last field of each
+# `veracrypt --text --list` line with at least four fields).
+vc_local_mountpoints() {
+  local line
+  while IFS= read -r line; do
+    # shellcheck disable=SC2086
+    set -- $line
+    [ $# -ge 4 ] && printf '%s\n' "${!#}"
+  done < <(veracrypt --text --list 2>/dev/null)
+  return 0
+}
+
+# True when <dir> holds a container file named <name> (no extension or any).
+container_file_in() {
+  local dir="$1" name="$2" f
+  [ -f "$dir/$name" ] && return 0
+  for f in "$dir/$name".*; do [ -f "$f" ] && return 0; done
+  return 1
+}
+
+# True when <path> (existing) resolves inside a mounted veracrypt container.
+# Reads the caller's VC_MPS array (the local mount points, as
+# vc_local_mountpoints prints them).
+inside_mount() {
+  local real mp mreal
+  real=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+  for mp in ${VC_MPS+"${VC_MPS[@]}"}; do
+    mreal=$(cd -P "$mp" 2>/dev/null && pwd -P) || continue
+    case "$real" in "$mreal"|"$mreal"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+# True when <root> is a container root: inside a mounted container, or
+# container-shaped -- <base>/<mountdir>/<name>/<name> -- with the layout
+# `vera mount` creates (mount dir named `mount`) or a known container of
+# that name ($HOME/<name> link, or a container file under <base>/volume or
+# $HOME/volume). Mounted or not: v3 never uses plaintext state for either.
+# Reads VC_MPS (see inside_mount).
+root_is_container() {
+  local root="$1" leaf parent mdir base
+  [ -d "$root" ] && inside_mount "$root" && return 0
+  leaf=$(basename "$root"); parent=$(dirname "$root")
+  [ "$leaf" = "$(basename "$parent")" ] || return 1
+  mdir=$(dirname "$parent"); base=$(dirname "$mdir")
+  [ "$(basename "$mdir")" = mount ] && return 0
+  [ -L "$HOME/$leaf" ] && return 0
+  container_file_in "$base/volume" "$leaf" && return 0
+  container_file_in "$HOME/volume" "$leaf" && return 0
+  return 1
+}
+
+# For a root that does not exist: print why it may come back and return 0,
+# or return 1 when vera can rule that out (the root is provably gone).
+root_may_return() {
+  local root="$1" v top hr
+  hr=$(vera_home_real)
+  case "$root" in
+    /*) ;;
+    *) echo "root is not an absolute path"; return 0 ;;
+  esac
+  case "$root" in
+    /Volumes/*)
+      v="${root#/Volumes/}"; v="/Volumes/${v%%/*}"
+      [ -d "$v" ] || { echo "volume $v is not attached"; return 0; } ;;
+  esac
+  case "$root" in
+    "$HOME"/Library/CloudStorage/*|"$hr"/Library/CloudStorage/*)
+      echo "cloud storage may be offline"; return 0 ;;
+  esac
+  top="${root#/}"; top="/${top%%/*}"
+  [ -d "$top" ] || { echo "$top is not present"; return 0; }
+  return 1
+}
+
+# Print the name under which vera syncs the plain-directory root <root>, or
+# return 1 when vera does not manage it: $HOME/<name> itself, the target of
+# a $HOME/<name> symlink (a `-d` name that links elsewhere), or an SSD's
+# /Volumes/<ssd>/<name>. A link into cloud storage is matched on its target
+# text, never resolved (resolving a cloud-storage path can stall).
+managed_root_name() {
+  local root="$1" e t r rest hr
+  hr=$(vera_home_real)
+  case "$root" in
+    "$hr"/*/*|"$HOME"/*/*) ;;
+    "$hr"/?*)   printf '%s\n' "${root#"$hr"/}"; return 0 ;;
+    "$HOME"/?*) printf '%s\n' "${root#"$HOME"/}"; return 0 ;;
+  esac
+  case "$root" in
+    /Volumes/*/*)
+      rest="${root#/Volumes/}"; rest="${rest#*/}"
+      case "$rest" in */*|"") ;; *) printf '%s\n' "$rest"; return 0 ;; esac ;;
+  esac
+  for e in "$HOME"/* "$HOME"/.[!.]*; do
+    [ -L "$e" ] || continue
+    t=$(readlink "$e") || continue
+    case "$t" in /*) ;; *) t="$hr/$t" ;; esac
+    if [ "$t" = "$root" ]; then basename "$e"; return 0; fi
+    case "$t" in */Library/CloudStorage/*) continue ;; esac
+    r=$(cd -P "$e" 2>/dev/null && pwd -P) || continue
+    if [ "$r" = "$root" ]; then basename "$e"; return 0; fi
+  done
+  return 1
+}
+
+# vera_orphans <base> [<name>...]
+#
+# Report vera's orphaned leftovers under <base> (the local $HOME in v3.2.0;
+# kept a parameter so SSD and remote variants can follow). Read-only: it
+# never deletes, moves or runs unison, and reads archive roots from headers
+# (archive_header_roots), never `-showarchive`.
+#
+# <name>... restricts the report to those container / `-d` names; with none,
+# everything under <base> is inspected. A vault-not-mounted line is printed
+# whatever the filter, because it means the vault was not inspected at all.
+#
+# Output: one line per finding, six TAB-separated fields, "-" for an empty
+# field, in a stable order (symlinks, then mount dirs, then the vault; each
+# in C-locale glob order):
+#
+#   <class> TAB <name> TAB <path> TAB <root> TAB <peer> TAB <note>
+#
+#   dangling-symlink              <base>/<name>, a symlink whose target text
+#                                 is <base>/mount/<name>/<name>, with no
+#                                 container file in <base>/volume and that
+#                                 container not mounted. root/peer "-".
+#   empty-mount-dir               <base>/mount/<name>, an empty directory
+#                                 with no container file and nothing mounted
+#                                 on it. root/peer "-".
+#   vault-archive-gone-container  an ar* in the mounted vault's state dir
+#                                 whose own root is container-shaped
+#                                 (.../mount/<name>/<name>), does not exist,
+#                                 and has no container file left.
+#   vault-archive-gone-plain      an ar* there whose own root is a plain
+#                                 directory that no longer exists. <name> is
+#                                 managed_root_name's answer, or "-".
+#   root-may-return               an ar* there whose own root is missing but
+#                                 may come back (root_may_return); <note> is
+#                                 why. Not provably gone: never delete it.
+#   vault-not-mounted             the vault exists (link or container file)
+#                                 but is not mounted; <path> is
+#                                 <base>/vera-state, <name> is vera-state.
+#
+# For archive classes <path> is the ar* file, in the vault state dir's
+# resolved form (its fp*/sc* with the same hash travel with it), <root> its own root and <peer> the other root as
+# //host/path. An archive whose root exists, whose container file is still
+# present (merely unmounted), or whose header is not recognized is not
+# reported. Paths containing a TAB or newline are not supported. Returns 0.
+vera_orphans() {
+  local base="$1"
+  shift
+  local LC_ALL=C
+  local names=("$@")
+  local VC_MPS=() mp n e t d f hdr why name
+  local rh rp h1 p1 h2 p2 peer leaf parent rbase vstat vdir base_real
+  base_real=$(cd -P "$base" 2>/dev/null && pwd -P) || base_real="$base"
+  while IFS= read -r mp; do
+    [ -n "$mp" ] && VC_MPS+=("$mp")
+  done < <(vc_local_mountpoints)
+
+  _orphan_emit() {
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "${2:--}" "${3:--}" "${4:--}" "${5:--}" "${6:--}"
+  }
+  _orphan_wanted() {
+    local w
+    [ ${#names[@]} -eq 0 ] && return 0
+    for w in "${names[@]}"; do [ "$w" = "$1" ] && return 0; done
+    return 1
+  }
+  _orphan_mounted_on() {  # <dir>: true when a mount point resolves to it
+    local real mreal mp
+    real=$(cd -P "$1" 2>/dev/null && pwd -P) || return 1
+    for mp in ${VC_MPS+"${VC_MPS[@]}"}; do
+      mreal=$(cd -P "$mp" 2>/dev/null && pwd -P) || continue
+      [ "$mreal" = "$real" ] && return 0
+    done
+    return 1
+  }
+
+  # 1. <base>/<name> symlinks into a container whose file is gone.
+  local cands=()
+  if [ ${#names[@]} -gt 0 ]; then
+    cands=("${names[@]}")
+  else
+    for e in "$base"/* "$base"/.[!.]*; do
+      [ -L "$e" ] && cands+=("$(basename "$e")")
+    done
+  fi
+  for n in ${cands+"${cands[@]}"}; do
+    e="$base/$n"
+    [ -L "$e" ] || continue
+    t=$(readlink "$e") || continue
+    case "$t" in
+      "$base/mount/$n/$n"|"$base_real/mount/$n/$n") ;;
+      *) continue ;;
+    esac
+    container_file_in "$base/volume" "$n" && continue
+    symlink_into_mount "$n" "$base" ${VC_MPS+"${VC_MPS[@]}"} && continue
+    _orphan_emit dangling-symlink "$n" "$e" - - "container file gone from $base/volume"
+  done
+
+  # 2. Empty <base>/mount/<name> with no container file, nothing mounted.
+  cands=()
+  if [ ${#names[@]} -gt 0 ]; then
+    cands=("${names[@]}")
+  else
+    for d in "$base/mount"/* "$base/mount"/.[!.]*; do
+      [ -d "$d" ] && [ ! -L "$d" ] && cands+=("$(basename "$d")")
+    done
+  fi
+  for n in ${cands+"${cands[@]}"}; do
+    d="$base/mount/$n"
+    [ -d "$d" ] && [ ! -L "$d" ] || continue
+    container_file_in "$base/volume" "$n" && continue
+    _orphan_mounted_on "$d" && continue
+    [ -z "$(ls -A "$d" 2>/dev/null)" ] || continue
+    _orphan_emit empty-mount-dir "$n" "$d" - - "no container file in $base/volume and nothing mounted"
+  done
+
+  # 3. Archives in the mounted vault whose own root is provably gone.
+  vstat=$(local_vault_status "$base" ${VC_MPS+"${VC_MPS[@]}"})
+  if [ "$vstat" != mounted ]; then
+    if [ "$vstat" = dangling ] || container_file_in "$base/volume" "$VAULT_NAME"; then
+      _orphan_emit vault-not-mounted "$VAULT_NAME" "$base/$VAULT_NAME" - - "state vault not mounted; its archives were not inspected"
+    fi
+    return 0
+  fi
+  vdir=$(vault_state_dir "$base")
+  vdir=$(cd -P "$vdir" 2>/dev/null && pwd -P) || return 0
+  for f in "$vdir"/ar*; do
+    [ -f "$f" ] || continue
+    hdr=$(archive_header_roots "$f") || continue
+    { IFS= read -r rh; IFS= read -r rp; IFS= read -r h1; IFS= read -r p1
+      IFS= read -r h2; IFS= read -r p2; } <<< "$hdr"
+    if [ "$h1" = "$rh" ] && [ "$p1" = "$rp" ]; then peer="//$h2/$p2"; else peer="//$h1/$p1"; fi
+    [ -e "$rp" ] && continue
+    leaf=$(basename "$rp"); parent=$(dirname "$rp")
+    rbase=""
+    if [ "$leaf" = "$(basename "$parent")" ] \
+       && [ "$(basename "$(dirname "$parent")")" = mount ]; then
+      rbase=$(dirname "$(dirname "$parent")")
+      name="$leaf"
+    else
+      name=$(managed_root_name "$rp") || name="-"
+    fi
+    _orphan_wanted "$name" || continue
+    if why=$(root_may_return "$rp"); then
+      _orphan_emit root-may-return "$name" "$f" "$rp" "$peer" "$why"
+      continue
+    fi
+    if [ -n "$rbase" ]; then
+      container_file_in "$rbase/volume" "$leaf" && continue
+      container_file_in "$base/volume" "$leaf" && continue
+      _orphan_emit vault-archive-gone-container "$name" "$f" "$rp" "$peer" "container file gone; root no longer exists"
+    else
+      _orphan_emit vault-archive-gone-plain "$name" "$f" "$rp" "$peer" "plain root no longer exists"
+    fi
+  done
+  return 0
+}
+
+# The facts line for one vera_orphans finding, shared by `vera clean` (its
+# orphaned class) and `vera diag sync` (its residue section) so both say the
+# same thing. Args: the six vera_orphans fields.
+orphan_reason() {  # <class> <name> <path> <root> <peer> <note>
+  local what
+  case "$1" in
+    dangling-symlink) echo "dangling link to container '$2': $6" ;;
+    empty-mount-dir)  echo "empty mount directory of container '$2': $6" ;;
+    vault-archive-gone-container)
+      echo "state vault archive of container '$2': root $4 no longer exists (pair: $5)" ;;
+    vault-archive-gone-plain)
+      what="plain directory"
+      [ "$2" != - ] && what="plain directory '$2'"
+      echo "state vault archive of $what: root $4 no longer exists (pair: $5)" ;;
+    root-may-return)  echo "root $4 (pair: $5): $6; left in place (root may return)" ;;
+    vault-not-mounted) echo "$6" ;;
+    *) echo "$6" ;;
+  esac
+}
+
 # Probe a peer's state for one container in a single round trip (the
 # responder-side carry-forward): whether its state directory exists, how many
 # ar* it holds, how many ar* remain in its legacy unison directory, and

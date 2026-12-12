@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [v3.2.0] - 2026-12-10
+
+### Added
+- `vera delete <name>...` retires local containers. It lists everything it will remove, then asks you to type every name (in any order); anything else aborts with nothing changed. For each name, in order, it dismounts the container if mounted, deletes the container file, `~/mount/<name>` and the `~/<name>` mount symlink (anything else at `~/<name>` is reported and left), removes the container's archives from the mounted state vault, and reports what the other side of each pairing still holds without touching it (or, when both sides are on this machine, that the other side's state goes with it). A name that fails (for example, a refused dismount) is skipped with nothing of it removed; the run ends with a per-name summary and exits 1 if any name failed. Unknown names are refused before anything changes. `--dry-run` lists and changes nothing; `--debug` prints each command as it runs. Local machine only.
+- `vera delete -i [<name>...]` offers containers one at a time, each with its own listing and typed-name prompt; Enter or anything other than the exact name skips it. With no names it offers every container in `~/volume/` except the state vault, which is offered only when named. A skip is not a failure: the summary lists it and the run exits 0 unless a deletion failed.
+- `vera delete vera-state` retires the state vault. Its listing warns, before the typed confirmation, that every plain (`-d`) pair on this machine starts fresh, that the vault's `kept/` area goes with it, and that `vera sync` refuses plain sides here until `vera create --vault` is run again; container state is unaffected. The vault is always processed last in a run, and is still deleted if an earlier name failed. Other mounted containers stay mounted.
+
+### Changed
+- `vera clean` also removes what a container or `-d` directory deleted by hand left behind: a `~/<name>` link into a mount whose container file is gone, an empty `~/mount/<name>` with no container file, and archives in the mounted state vault whose own directory no longer exists (with their `fp`/`sc` files). This is the first time `vera clean` reads inside the vault; an archive whose directory may come back (for example on an unplugged volume) is listed and left. With the vault not mounted, the listing says it was not inspected and nothing in it is touched. These orphans follow the usual confirmation, `--dry-run`, `--yes` and `--keep`, and `vera diag sync` lists them too.
+- `vera selftest --full` now ends by running `vera delete` on its throwaway container (after a remount) and checks the container file, `~/mount/<name>` and the `~/<name>` link are gone, so a real sync followed by a real delete is exercised end to end. A run that fails before that stage still cleans up by hand; `--keep` skips the remount and delete and says so. The default tier is unchanged.
+
 ## [v3.1.0] - 2026-12-06
 
 ### Breaking
