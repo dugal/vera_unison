@@ -16,9 +16,11 @@
 #   create -> mount -> sync -> unmount cycle over a throwaway ~10MB VeraCrypt
 #   container in an isolated temp HOME (password via `vera create/mount --stdin`),
 #   then remounts it and retires it with `vera delete` (typed confirmation on
-#   stdin), asserting the container file, mount dir and link are gone. The
-#   EXIT trap's hand cleanup is only a fallback for a run that fails first;
-#   `--keep` skips the delete stage.
+#   stdin), asserting the container file, mount dir and link are gone. A
+#   last stage turns a small synthetic tree into a second container with
+#   `vera create --from`, checks the copy's attributes with native tools, and
+#   deletes it too. The EXIT trap's hand cleanup is only a fallback for a run
+#   that fails first; `--keep` skips both delete stages.
 #   Requires veracrypt + macFUSE + non-interactive sudo; when any is absent it
 #   SKIPs cleanly (exit 0) so the clean-container release gate and CI stay green.
 #
@@ -72,7 +74,7 @@ source_library() {
 # Source libraries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.2.0"
+VERSION="v3.3.0"
 
 usage() {
   cat <<EOF
@@ -87,15 +89,17 @@ honoured by a live unison run. veracrypt is mocked; no sudo; unattended.
 
 --full (whole-pipeline smoke): drives a REAL vera create -> mount -> sync ->
 unmount cycle over a throwaway ~10MB VeraCrypt container in an isolated temp
-HOME, then remounts it and retires it with vera delete. Requires veracrypt + macFUSE + non-interactive sudo (run 'sudo -v' first
+HOME, then remounts it and retires it with vera delete; finally turns a small
+synthetic tree into a second container with vera create --from, checks the
+copied attributes, and deletes it. Requires veracrypt + macFUSE + non-interactive sudo (run 'sudo -v' first
 to cache credentials); SKIPs cleanly (exit 0) when any is unavailable.
 
 Options:
-  --full       Run the real create/mount/sync/unmount/delete pipeline instead
-               of the mocked sync smoke. SKIPs (exit 0) when veracrypt/macFUSE/sudo
-               are unavailable.
+  --full       Run the real create/mount/sync/unmount/delete pipeline and the
+               create --from stage instead of the mocked sync smoke. SKIPs
+               (exit 0) when veracrypt/macFUSE/sudo are unavailable.
   --keep       Retain the scratch dir and leave the volume attached (for
-               inspection); with --full, also skip the vera delete stage.
+               inspection); with --full, also skip both vera delete stages.
                Default removes both on exit.
   -h --help    Print this message and exit 0.
   --version    Print the version and exit 0.
@@ -189,6 +193,8 @@ run_full_pipeline() {
   FMOUNTPT="/Volumes/$FVOL"
   FDEV=""
   FDELETED=false   # set once the vera delete stage has run (EXIT trap reads it)
+  FFROM_MADE=false     # stage 7 created its container file
+  FFROM_DELETED=false  # stage 7's vera delete succeeded
   mkdir -p "$FHOME" "$FBIN" "$FUNISON"
 
   # A throwaway password: kept in a shell variable only, forwarded to veracrypt
@@ -219,8 +225,14 @@ MOCK
       echo
       echo "--keep: retained scratch at $FSCRATCH"
       echo "        (vera delete stage skipped; if the container is still mounted, unmount with:"
-      echo "         sudo veracrypt --text --dismount \"$FHOME/mount/smoke\")"
+      echo "         sudo veracrypt --text --dismount \"$FHOME/mount/smoke\""
+      echo "         sudo veracrypt --text --dismount \"$FHOME/mount/fromsmoke\")"
       return
+    fi
+    # Same fallback for the stage 7 (create --from) container.
+    if [ "$FFROM_DELETED" != true ] && \
+       veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/fromsmoke"; then
+      sudo -n veracrypt --text --dismount "$FHOME/mount/fromsmoke" >/dev/null 2>&1 || true
     fi
     # Fallback only: a run that failed before the vera delete stage (or
     # whose delete failed) leaves the container for hand cleanup. After a
@@ -247,9 +259,9 @@ MOCK
     if [ "$1" = "0" ]; then echo "PASS: $2"; else echo "FAIL: $2"; fails=$((fails+1)); fi
   }
 
-  echo "vera selftest --full: driving real create -> mount -> sync -> unmount -> delete"
+  echo "vera selftest --full: driving real create -> mount -> sync -> unmount -> delete, then create --from"
   echo "  scratch HOME: $FHOME"
-  echo "  container:    smoke (10M)"
+  echo "  containers:   smoke (10M), fromsmoke (sized from a small tree, about 65M)"
   echo
 
   # --- Stage 1: create -----------------------------------------------------
@@ -376,8 +388,67 @@ MOCK
     echo
   fi
 
+  # --- Stage 7: vera create --from (a second throwaway container) ----------
+  # Builds a small tree outside the scratch HOME with the attributes the
+  # copy promises to carry (mode, old mtime, xattr, hard link, symlink),
+  # turns it into a container in one command, and checks the copy with
+  # native tools rather than the command's own verify. Then retires it with
+  # vera delete (skipped under --keep).
+  echo "== Stage 7: vera create --from --stdin fromsmoke =="
+  local FSRC="$FSCRATCH/src/fromsmoke"
+  local FROOT="$FHOME/fromsmoke"             # <base>/<name> -> mounted root
+  local FFILE="$FHOME/volume/fromsmoke"
+  mkdir -p "$FSRC/sub/deep"
+  printf 'from payload\n' > "$FSRC/a.txt"
+  chmod 640 "$FSRC/a.txt"
+  printf 'old\n' > "$FSRC/sub/old.txt"
+  touch -t 202001020304.05 "$FSRC/sub/old.txt"
+  xattr -w user.vera.selftest kept "$FSRC/a.txt"
+  ln "$FSRC/a.txt" "$FSRC/sub/deep/a_hard"
+  ln -s ../a.txt "$FSRC/sub/rel_link"
+  local src_sig
+  src_sig="$(cd "$FSRC" && find . -exec stat -f '%N %Sp %z %m %i' {} + | LC_ALL=C sort)"
+
+  local from_out
+  from_out="$(printf '%s\n' "$FPW" | HOME="$FHOME" PATH="$FPATH" "$VERA" create --from "$FSRC" --stdin 2>&1)"
+  rc=$?
+  [ -f "$FFILE" ] && FFROM_MADE=true
+  fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera create --from exited $rc (want 0)"
+  fcheck "$(veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/fromsmoke" && echo 0 || echo 1)" \
+         "container listed as mounted at \$HOME/mount/fromsmoke"
+  fcheck "$([ "$(readlink "$FROOT" 2>/dev/null)" = "$FHOME/mount/fromsmoke/fromsmoke" ] && echo 0 || echo 1)" \
+         "\$HOME/fromsmoke links to the container root (name from the tree)"
+  fcheck "$([ -d "$FHOME/mount/fromsmoke/.unison" ] && echo 0 || echo 1)" "state dir created"
+  fcheck "$([ "$(cat "$FROOT/a.txt" 2>/dev/null)" = "from payload" ] && echo 0 || echo 1)" "a.txt payload copied"
+  fcheck "$([ "$(stat -f %Lp "$FROOT/a.txt" 2>/dev/null)" = 640 ] && echo 0 || echo 1)" "a.txt mode 640 kept"
+  fcheck "$([ "$(stat -f %m "$FROOT/sub/old.txt" 2>/dev/null)" = "$(stat -f %m "$FSRC/sub/old.txt")" ] && echo 0 || echo 1)" \
+         "sub/old.txt mtime kept"
+  fcheck "$([ "$(xattr -p user.vera.selftest "$FROOT/a.txt" 2>/dev/null)" = kept ] && echo 0 || echo 1)" \
+         "extended attribute kept"
+  fcheck "$([ -f "$FROOT/sub/deep/a_hard" ] && \
+            [ "$(stat -f %i "$FROOT/sub/deep/a_hard")" = "$(stat -f %i "$FROOT/a.txt")" ] && echo 0 || echo 1)" \
+         "hard link kept (one inode)"
+  fcheck "$([ -L "$FROOT/sub/rel_link" ] && [ "$(readlink "$FROOT/sub/rel_link")" = ../a.txt ] && echo 0 || echo 1)" \
+         "relative symlink kept as a link"
+  fcheck "$([ "$(cd "$FSRC" && find . -exec stat -f '%N %Sp %z %m %i' {} + | LC_ALL=C sort)" = "$src_sig" ] && echo 0 || echo 1)" \
+         "source tree unchanged"
+  if [ "$rc" -ne 0 ]; then echo "--- vera create --from output ---"; echo "$from_out"; echo "--- /vera create --from output ---"; fi
+
+  if [ "$KEEP" = true ]; then
+    echo "   (--keep: fromsmoke is left mounted; vera delete not run)"
+  elif [ "$FFROM_MADE" = true ]; then
+    del_out="$(printf 'fromsmoke\n' | HOME="$FHOME" PATH="$FPATH" "$VERA" delete fromsmoke 2>&1)"
+    rc=$?
+    [ "$rc" -eq 0 ] && FFROM_DELETED=true
+    fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera delete fromsmoke exited $rc (want 0)"
+    fcheck "$([ ! -e "$FFILE" ] && [ ! -e "$FHOME/mount/fromsmoke" ] && [ ! -L "$FROOT" ] && echo 0 || echo 1)" \
+           "fromsmoke container file, mount dir and link gone"
+    [ "$rc" -ne 0 ] && printf '%s\n' "$del_out"
+  fi
+  echo
+
   if [ "$fails" -eq 0 ]; then
-    echo "All vera selftest --full checks PASS (real create/mount/sync/unmount/delete cycle)."
+    echo "All vera selftest --full checks PASS (real create/mount/sync/unmount/delete cycle, create --from)."
     return 0
   else
     echo "vera selftest --full: $fails check(s) FAILED."

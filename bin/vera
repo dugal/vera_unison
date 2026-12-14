@@ -16,7 +16,7 @@
 # opt/bin/vera into the Cellar).
 #
 
-VERSION="v3.2.0"
+VERSION="v3.3.0"
 
 usage() {
   cat <<'EOF'

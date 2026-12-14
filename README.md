@@ -4,8 +4,8 @@
 
 vera_unison is a set of macOS shell tools for keeping encrypted
 home-directory data in sync between machines without trusting a cloud
-service. A single `vera` command creates, mounts and retires VeraCrypt
-containers, syncs directories into them with Unison, and diagnoses or
+service. A single `vera` command creates VeraCrypt containers (empty, or
+filled from an existing directory), mounts and retires them, syncs directories into them with Unison, and diagnoses or
 smoke-tests the result. There are two ways to deploy it: with the
 containers on a portable SSD that travels between machines, or with the
 containers on a remote host that the local machine syncs to over SSH. It
@@ -107,7 +107,9 @@ repeated runs, and needs no sudo. It exits 0 on success.
 `vera create` -> `vera mount` -> `vera sync` -> `vera unmount` cycle over
 a throwaway ~10MB encrypted container in an isolated temp `$HOME`
 (password supplied via `--stdin`), then remounts it and retires it with
-`vera delete` (typed confirmation on stdin). This is the tier that actually
+`vera delete` (typed confirmation on stdin), and finally makes a second
+container from a small synthetic tree with `vera create --from`, checks the
+copy with native tools, and deletes it. This is the tier that actually
 exercises every command in the Quickstart, not just `sync`:
 
 ```bash
@@ -133,7 +135,7 @@ default for both commands remains an interactive prompt.
 
 | Subcommand | Description |
 |---|---|
-| `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory. `--vault` creates this machine's state vault instead (see "The state vault") |
+| `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory. `--from <path>` sizes the container from a local directory tree, copies the tree in and leaves it mounted (see "Create a container from an existing directory"). `--vault` creates this machine's state vault instead (see "The state vault") |
 | `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory |
 | `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
 | `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
@@ -169,6 +171,79 @@ hash, and an HFS+ filesystem (VeraCrypt's `--encryption`, `--hash`, and
 Move the resulting container file (`~/volume/mydata`) to wherever it
 will live -- the `volume/` directory of a portable SSD for the SSD
 workflow, or its eventual home on a remote host for the SSH workflow.
+
+### Create a container from an existing directory
+
+```bash
+vera create --from ~/projects/notes --dry-run   # measure and show the plan
+vera create --from ~/projects/notes             # container 'notes', mounted
+vera create --from ~/notes --replace            # convert ~/notes in place
+```
+
+`--from <path>` turns a directory tree on this machine into a container in
+one step: it measures the tree, creates a container big enough to hold it,
+copies the tree in with `ditto`, checks the copy, and leaves the container
+mounted with `~/<name>` linked into it, ready to sync. The name defaults to
+the tree's last path component; give one after the options to choose
+another. The source may be a plain directory or a mounted container's
+`~/<name>`.
+
+**Size.** No `-s` is needed. The tree's need is the apparent size of every
+file rounded up to 4K (a hard-linked file counted once, a sparse file at its
+full length, because the container's HFS+ filesystem does not keep files
+sparse), plus 1K per entry, plus extended attribute bytes. The container is
+the larger of need x 1.25 and need + 64M, rounded up to a whole M. `-s`
+still works as an override, and is refused when it is smaller than that.
+After the new container is mounted, its free space is checked against the
+need before the copy starts.
+
+**Refused before anything is created.** The source is not a readable
+directory, or contains `~/volume` or `~/mount`; the name is empty, contains
+`/`, `.` or whitespace, is `vera-state`, or is already a container; `~/<name>`
+is already in use (see `--replace`); `~/mount/<name>` exists and is not
+empty; `-s` is smaller than the rule; there is not enough free space for the
+container file. A pre-scan also refuses, listing each entry, when the tree
+holds FIFOs, sockets, devices, unreadable entries, or files whose own ACL
+denies delete: `ditto` either hangs on these or silently drops them. Move or
+remove them and run again. `--from` with `--vault` is an error, and the
+cross-machine forms (`--from <host>:<name>`, `--clone`, `--on`) are refused
+as not supported yet.
+
+**What the copy keeps.** The copy is complete (the sync ignores such as
+`.git` and `node_modules` do not apply) and carries modes, BSD flags,
+modification times (to the whole second: HFS+ has no finer times), extended
+attributes, resource forks, ACLs, hard links and symlinks. It cannot carry
+setuid, setgid and sticky bits, or ACL entries a file inherited from its
+parent; those are listed as "not carried" when the copy finishes, and the
+command still succeeds. Owners are not kept: containers are mounted without
+ownership.
+
+**Verification.** Before reporting success, every source path is looked up
+on the copy and compared for type, size, mode, flags, modification time,
+link target, hard-link grouping, extended attributes and ACLs.
+`--checksum` also compares every file's content (slower: on a 30,000-entry
+tree about 24 seconds against about 5).
+
+**The original tree is never touched** unless you ask. When the tree is
+`~/<name>` itself, the container's link has nowhere to go, so the command
+refuses unless you add `--replace`: once the copy is verified, the tree is
+renamed to `~/<name>.pre-vera` and the link put in its place. Nothing is
+ever deleted; remove `~/<name>.pre-vera` yourself when you are satisfied --
+until then it is a plaintext copy outside any container.
+
+**On failure or interrupt** (a copy error, a verification mismatch, Ctrl-C)
+the new container is dismounted and left in `~/volume`, unlinked; the
+message names it and the remedy, `vera delete <name>`. The source tree is
+unchanged.
+
+**Sync history.** The new container starts with no sync history. If the
+tree was a plain (`-d`) side of a pairing, or a container's root, that
+pairing does not carry over: the next sync of the new container starts
+fresh, as a new pair.
+
+`--dry-run` measures the tree for real and prints the entry count, the
+need, the container size, the free-space result and the plan, and changes
+nothing.
 
 ---
 

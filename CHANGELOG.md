@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v3.3.0] - 2026-12-14
+
+### Added
+- `vera create --from <path> [<name>]` builds a container from an existing local directory tree. vera measures the tree (each file's apparent size rounded up to a 4096-byte block, hard links counted once, sparse files at full size, plus per-entry and extended-attribute overhead) and sizes the container at the larger of 1.25 times that or that plus 64M. It then creates and mounts the container, copies the tree in with `ditto`, checks every source path against the copy (type, size, mode, whole-second mtime, symlink target, hard-link grouping), and leaves the container mounted with `~/<name>` linked. `<name>` defaults to the tree's last path component. `--checksum` adds a content comparison. Bits and entries HFS+ cannot hold (setuid, setgid and sticky bits, inherited ACL entries) are reported as not carried, not failed. A source container's own `.unison` state is not copied, so its pairs start fresh.
+- Every check runs before anything is created, and any failure stops the command. It refuses a source that holds FIFOs, sockets, devices, unreadable entries or files whose own ACL denies delete, and lists them. It also refuses a name that is taken or contains whitespace or a `.`, an `-s` below the computed size, and too little free disk. `--from` combined with `--vault`, a `<host>:<name>` source, `--clone` or `--on` is refused as not supported yet. `--dry-run` measures the tree and prints the size, the free-space check and the copy plan, and changes nothing.
+- `--replace`, when the source tree is `~/<name>` itself, renames the original to `~/<name>.pre-vera` after verification and puts the container link in its place. vera never deletes the original. If the copy or verification fails, or the run is interrupted, vera dismounts the new container and keeps its file, prints the path, and names `vera delete <name>` as the cleanup; the original is untouched.
+- `vera selftest --full` gains a stage that runs a real `vera create --from` on a small synthetic tree, checks the copy with native tools, and deletes the container (`--keep` skips the delete).
+
 ## [v3.2.0] - 2026-12-10
 
 ### Added

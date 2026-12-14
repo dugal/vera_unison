@@ -84,7 +84,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.2.0"
+VERSION="v3.3.0"
 
 DEBUG_LEVEL=0
 INTERACTIVE=false

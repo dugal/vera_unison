@@ -1757,3 +1757,385 @@ build_unison_flags() {
   echo "${flags[@]}"
 }
 
+
+# ---------------------------------------------------------------------------
+# Container sizing (shared with a future resize and the cross-machine create cases)
+#
+# The rule comes from the HFS+ / ditto probe
+# (tests/verification/vu_158_hfs_ditto_probe.sh):
+#
+#   need      = sum over regular files and symlinks of the apparent size
+#               rounded up to 4096 (a hard-linked file once)
+#             + 1024 per entry (every name, the root included)
+#             + extended attribute bytes (resource forks included)
+#   container = the larger of need x 1.25 and need + 64M, rounded up to a
+#               whole M
+#
+# Apparent size, not allocated size: a sparse file on APFS expands to its
+# full length on HFS+. A symlink's target lives in a data fork on HFS+, so
+# it takes a block. Small xattrs cost no measurable space but are counted
+# at their byte size; the per-entry allowance and the headroom absorb the
+# rest. macOS only (stat -f, ls -@).
+# ---------------------------------------------------------------------------
+
+VERA_SIZE_BLOCK=4096
+VERA_SIZE_PER_ENTRY=1024
+VERA_SIZE_FLOOR_MB=64
+
+# Measure a directory tree for a container fill. Prints one line:
+#   <need> <data> <entries> <xattr>
+# all in bytes except <entries>, a count. Returns 1 (message on stderr)
+# when <root> is not a directory or the walk could not read every entry;
+# a partial measure is never printed.
+vera_tree_measure() {
+  local root="$1"
+  if [ ! -d "$root" ]; then
+    error_msg "vera_tree_measure: not a directory: $root"
+    return 1
+  fi
+  local tmp rc data_line xattr fmt all one
+  tmp=$(mktemp "${TMPDIR:-/tmp}/vera_measure.XXXXXX") || return 1
+  # Hard links are keyed by device and inode, but BSD stat's %d costs about
+  # 1.3 ms per entry (40s for 30k files, measured) while the other fields
+  # are near free. A tree on one filesystem has one device, so print a
+  # constant in its place; only a tree that crosses a mount pays for %d.
+  all=$(find "$root" 2>/dev/null | wc -l)
+  one=$(find "$root" -xdev 2>/dev/null | wc -l)
+  if [ "$all" -eq "$one" ]; then
+    fmt='%Sp 0 %i %l %z'
+  else
+    fmt='%Sp %d %i %l %z'
+  fi
+  # stat prints no names, so no name byte (newline included) can break
+  # the parse. %Sp's first character is the type: - file, d dir, l link.
+  find "$root" -exec stat -f "$fmt" {} + > "$tmp"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    rm -f "$tmp"
+    error_msg "vera_tree_measure: could not read every entry under $root"
+    return 1
+  fi
+  data_line=$(awk -v blk="$VERA_SIZE_BLOCK" '
+    { entries++
+      t = substr($1, 1, 1)
+      if (t != "-" && t != "l") next
+      if (t == "-" && $4 > 1) { k = $2 ":" $3; if (k in seen) next; seen[k] = 1 }
+      data += int(($5 + blk - 1) / blk) * blk }
+    END { printf "%.0f %d\n", data, entries }' "$tmp")
+  rm -f "$tmp"
+  # ls -l@ lists each xattr on its own line as <tab>name<tab>  size.
+  xattr=$(find "$root" -exec ls -ld@ {} + 2>/dev/null | awk -F'\t' '
+    /^\t/ { n = $NF; gsub(/ /, "", n); if (n ~ /^[0-9]+$/) x += n }
+    END { printf "%.0f\n", x }')
+  local data entries
+  read -r data entries <<EOM
+$data_line
+EOM
+  local need=$(( data + entries * VERA_SIZE_PER_ENTRY + xattr ))
+  echo "$need $data $entries $xattr"
+}
+
+# Container size in whole M for a need in bytes: the larger of need x 1.25
+# and need + 64M, rounded up.
+vera_size_for_need() {
+  local need="$1"
+  local mib=1048576
+  local scaled=$(( (need * 5 + 3) / 4 ))
+  local floored=$(( need + VERA_SIZE_FLOOR_MB * mib ))
+  local want=$scaled
+  [ "$floored" -gt "$want" ] && want=$floored
+  echo $(( (want + mib - 1) / mib ))
+}
+
+# Bytes for a veracrypt --size value: a whole number with an optional
+# K, M, G or T suffix (binary units, either case), bare = bytes. Returns 1
+# on anything else.
+vera_size_bytes() {
+  local v="$1" n mult
+  case "$v" in
+    *[kK]) n="${v%?}"; mult=1024 ;;
+    *[mM]) n="${v%?}"; mult=1048576 ;;
+    *[gG]) n="${v%?}"; mult=1073741824 ;;
+    *[tT]) n="${v%?}"; mult=1099511627776 ;;
+    *)     n="$v";     mult=1 ;;
+  esac
+  case "$n" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  echo $(( 10#$n * mult ))
+}
+
+# ---------------------------------------------------------------------------
+# Tree fill: pre-scan, copy, verify (shared with the cross-machine create cases)
+#
+# From the HFS+ / ditto probe: ditto carries modes, whole-second mtimes,
+# xattrs, resource forks, ACLs, BSD flags, hard links and symlinks into a
+# Journaled HFS+ volume. It blocks forever on a FIFO and drops sockets,
+# devices, unreadable entries and files whose own ACL denies delete, so the
+# pre-scan refuses those before anything is created. It does not carry
+# setuid, setgid or sticky bits, or inherited ACL entries; the verify
+# reports those as
+# not carried rather than as a failure.
+#
+# Report lines from the pre-scan and the verify are tab-separated:
+#   <kind>\t<path>[\t<detail>]
+# with any newline in a path shown as '?'. Paths in the verify are relative
+# to the tree root and start with "./" ("." is the root itself).
+# ---------------------------------------------------------------------------
+
+# List the entries under <root> that a fill cannot carry. Prints one line
+# per offender: fifo, socket, device, unreadable, or acl-deny-delete (a
+# regular file whose own ACL denies delete; the same ACL on a directory is
+# fine, macOS puts it on ~/Documents). Symlinks are never followed.
+# Returns 0 when there is nothing to report, 1 when something was listed,
+# 2 when <root> is not a directory. Writes nothing to disk.
+vera_tree_prescan() {
+  local root="${1:-}"
+  if [ ! -d "$root" ] || [ -L "$root" ]; then
+    error_msg "vera_tree_prescan: not a directory: $root"
+    return 2
+  fi
+  local out
+  # One walk for type and access(2) checks, which honour ACLs. An entry
+  # find cannot descend into is listed by its own name (unreadable), so the
+  # walk's own errors carry nothing the report lacks.
+  out=$(
+    find "$root" -exec sh -c '
+      for f; do
+        [ -L "$f" ] && continue
+        k=
+        if [ -p "$f" ]; then k=fifo
+        elif [ -S "$f" ]; then k=socket
+        elif [ -b "$f" ] || [ -c "$f" ]; then k=device
+        elif [ -d "$f" ]; then { [ -r "$f" ] && [ -x "$f" ]; } || k=unreadable
+        else [ -r "$f" ] || k=unreadable
+        fi
+        [ -n "$k" ] && printf "%s\t%s\n" "$k" "$(printf "%s" "$f" | tr "\n" "?")"
+      done
+      exit 0' sh {} + 2>/dev/null
+    # ls -lne: an entry line, then one " N: <id> [inherited] allow|deny
+    # <perms>" line per ACL entry. Eight fields precede the name.
+    find "$root" -type f -exec env LC_ALL=C ls -ldne {} + 2>/dev/null | awk '
+      /^-/ { cur = $0
+             sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "", cur)
+             next }
+      /^ [0-9]+: / && / deny / && /[ ,]delete([ ,]|$)/ {
+             if (!(cur in done)) { print "acl-deny-delete\t" cur; done[cur] = 1 } }'
+  )
+  [ -z "$out" ] && return 0
+  printf '%s\n' "$out"
+  return 1
+}
+
+# Copy the contents of <src> into <dst>, an existing empty directory, with
+# ditto, then give <dst> the root's own mode and times (ditto leaves the
+# destination root's as they were). Run vera_tree_prescan first: ditto
+# blocks forever on a FIFO. Returns 1, with ditto's messages on stderr, when
+# the copy did not finish cleanly; whatever was copied is left in place.
+vera_tree_fill() {
+  local src="${1:-}" dst="${2:-}"
+  if [ ! -d "$src" ]; then
+    error_msg "vera_tree_fill: not a directory: $src"
+    return 1
+  fi
+  if [ ! -d "$dst" ] || [ -n "$(ls -A "$dst" 2>/dev/null)" ]; then
+    error_msg "vera_tree_fill: destination is not an empty directory: $dst"
+    return 1
+  fi
+  local errs rc
+  errs=$(ditto "$src" "$dst" 2>&1 >/dev/null)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    error_msg "ditto exited $rc copying $src to $dst"
+    [ -n "$errs" ] && printf '%s\n' "$errs" | sed 's/^/  /' >&2
+    return 1
+  fi
+  chmod "$(stat -f '%Mp%Lp' "$src")" "$dst" 2>/dev/null
+  touch -r "$src" "$dst" || return 1
+  return 0
+}
+
+# Check that <dst> holds a faithful copy of <src>:
+#
+#   vera_tree_verify [--checksum] [--work <dir>] <src> <dst>
+#
+# Every source path is looked up on the copy (never by comparing name
+# bytes: HFS+ stores names NFD), and compared for type, permission bits,
+# BSD flags, whole-second mtime (files and directories), size (files),
+# link target (symlinks), hard-link grouping, extended attribute names and
+# sizes, and explicit ACL entries. Directory sizes, link counts, symlink
+# modes and mtimes, owners, and xattrs the copy has beyond the source's are
+# not compared. --checksum adds a content compare of every regular file.
+#
+# Prints one line per finding: missing, extra, type, mode, flags, mtime,
+# size, target, hardlink, xattr, acl, content, or not-carried (setuid,
+# setgid, sticky, inherited acl). Returns 0 when the only findings are not-carried,
+# 1 when anything else was found, 2 on a usage or I/O error.
+#
+# The work files hold the tree's names. --work puts them somewhere other
+# than $TMPDIR (inside the encrypted volume, when the source is itself a
+# container); the directory is created and removed.
+vera_tree_verify() {
+  local checksum=false work=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --checksum) checksum=true; shift ;;
+      --work) work="${2:-}"; shift; [ $# -gt 0 ] && shift ;;
+      *) break ;;
+    esac
+  done
+  local src="${1:-}" dst="${2:-}"
+  if [ ! -d "$src" ] || [ ! -d "$dst" ]; then
+    error_msg "vera_tree_verify: usage: vera_tree_verify [--checksum] [--work <dir>] <src> <dst>"
+    return 2
+  fi
+  if [ -n "$work" ]; then
+    mkdir -p "$work" || return 2
+    work=$(mktemp -d "$work/verify.XXXXXX") || return 2
+  else
+    work=$(mktemp -d "${TMPDIR:-/tmp}/vera_verify.XXXXXX") || return 2
+  fi
+  local rc
+  _vera_tree_verify_in "$checksum" "$src" "$dst" "$work"
+  rc=$?
+  rm -rf "$work"
+  return "$rc"
+}
+
+_vera_tree_verify_in() {
+  local checksum="$1" src="$2" dst="$3" w="$4"
+  local rel show
+  # Source walk: what is missing on the copy is reported here; the rest go
+  # into aligned NUL lists (source path, copy path) plus a display list.
+  # Each output file is opened once for the whole loop.
+  (cd "$src" && find . -print0) > "$w/s.rel" || return 2
+  while IFS= read -r -d '' rel; do
+    show=${rel//$'\n'/?}
+    if [ ! -e "$dst/$rel" ] && [ ! -L "$dst/$rel" ]; then
+      printf 'missing\t%s\n' "$show"
+      continue
+    fi
+    printf '%s\0' "$src/$rel" >&3
+    printf '%s\0' "$dst/$rel" >&4
+    printf '%s\n' "$show" >&5
+    if [ ! -L "$src/$rel" ]; then
+      printf '%s\0' "$src/$rel" >&6
+      printf '%s\0' "$dst/$rel" >&7
+      if [ -f "$src/$rel" ]; then
+        printf '%s\0' "$src/$rel" >&8
+        printf '%s\0' "$dst/$rel" >&9
+        printf '%s\n' "$show" >&10
+      fi
+    fi
+  done < "$w/s.rel" > "$w/report" 3> "$w/s.paths" 4> "$w/d.paths" 5> "$w/names" \
+    6> "$w/s.ls" 7> "$w/d.ls" 8> "$w/s.files" 9> "$w/d.files" 10> "$w/f.names"
+  # Copy walk: anything the source does not have (APFS lookups are
+  # normalization-insensitive too, so an NFD name finds its NFC source).
+  (cd "$dst" && find . -print0) > "$w/d.rel" || return 2
+  while IFS= read -r -d '' rel; do
+    if [ ! -e "$src/$rel" ] && [ ! -L "$src/$rel" ]; then
+      printf 'extra\t%s\n' "${rel//$'\n'/?}" >> "$w/report"
+    fi
+  done < "$w/d.rel"
+
+  # stat both sides in the same order. %p octal type+mode, %z size, %m
+  # mtime, %i inode, %f flags, %Y link target (last: it may hold spaces).
+  local fmt='%p%t%z%t%m%t%i%t%f%t%Y'
+  local n
+  n=$(wc -l < "$w/names" | tr -d ' ')
+  if [ "$n" -gt 0 ]; then
+    xargs -0 stat -f "$fmt" < "$w/s.paths" > "$w/s.stat" 2>/dev/null
+    xargs -0 stat -f "$fmt" < "$w/d.paths" > "$w/d.stat" 2>/dev/null
+    if [ "$(wc -l < "$w/s.stat" | tr -d ' ')" != "$n" ] ||
+       [ "$(wc -l < "$w/d.stat" | tr -d ' ')" != "$n" ]; then
+      error_msg "vera_tree_verify: could not stat every entry (changed during the verify?)"
+      return 2
+    fi
+    paste "$w/s.stat" "$w/d.stat" "$w/names" | awk -F'\t' '
+      function oct(s,   i, v) { v = 0; for (i = 1; i <= length(s); i++) v = v * 8 + substr(s, i, 1); return v }
+      { sp = oct($1); dp = oct($7)
+        st = int(sp / 4096); dt = int(dp / 4096)
+        name = $13; for (i = 14; i <= NF; i++) name = name "\t" $i
+        if (st != dt) { print "type\t" name; next }
+        islink = (st == 10); isfile = (st == 8); isroot = (name == ".")
+        if (!islink) {
+          # rwx bits must match; setuid (04000), setgid (02000) and sticky
+          # (01000) the copy lacks are not carried, ones it gained are a
+          # mismatch.
+          sm = sp % 4096; dm = dp % 4096
+          if (sm % 512 != dm % 512) printf "mode\t%s\t%o -> %o\n", name, sm, dm
+          sh = int(sm / 512); dh = int(dm / 512)
+          if (sh % 2 == 1 && dh % 2 == 0)                 print "not-carried\t" name "\tsticky"
+          if (int(sh / 2) % 2 == 1 && int(dh / 2) % 2 == 0) print "not-carried\t" name "\tsetgid"
+          if (sh >= 4 && dh < 4)                          print "not-carried\t" name "\tsetuid"
+          if ((dh % 2 == 1 && sh % 2 == 0) || (int(dh / 2) % 2 == 1 && int(sh / 2) % 2 == 0) || (dh >= 4 && sh < 4))
+            printf "mode\t%s\t%o -> %o\n", name, sm, dm
+          if ($5 != $11) print "flags\t" name "\t" $5 " -> " $11
+          if ($3 != $9) print "mtime\t" name "\t" $3 " -> " $9
+        }
+        if (isfile && $2 != $8) print "size\t" name "\t" $2 " -> " $8
+        if (islink && $6 != $12) print "target\t" name
+        if (isfile) {
+          if (($4 in s2d) && s2d[$4] != $10) print "hardlink\t" name
+          else if (($10 in d2s) && d2s[$10] != $4) print "hardlink\t" name
+          s2d[$4] = $10; d2s[$10] = $4
+        }
+      }' >> "$w/report"
+  fi
+
+  # xattrs and ACLs, from ls -lne@ on files and directories. ls sorts its
+  # operands, so entries are keyed by name with the side's prefix removed.
+  if [ -s "$w/s.ls" ]; then
+    {
+      xargs -0 env LC_ALL=C ls -ldne@ < "$w/s.ls" 2>/dev/null | sed 's/^/S/'
+      xargs -0 env LC_ALL=C ls -ldne@ < "$w/d.ls" 2>/dev/null | sed 's/^/D/'
+    } | awk -v sp="$src/" -v dp="$dst/" '
+      function key(line, side,   p) {
+        sub(/^[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ +[^ ]+ /, "", line)
+        p = (side == "S") ? sp : dp
+        if (index(line, p) == 1) line = substr(line, length(p) + 1)
+        return line
+      }
+      { side = substr($0, 1, 1); line = substr($0, 2) }
+      line ~ /^\t/ {                      # xattr: <tab>name<tab>  size
+        split(line, a, "\t"); sz = a[3]; gsub(/ /, "", sz)
+        x[side, cur[side], a[2]] = sz
+        if (side == "S") xs[cur["S"], a[2]] = 1
+        next }
+      line ~ /^ [0-9]+: / {               # ACL entry
+        e = line; sub(/^ [0-9]+: /, "", e)
+        if (e ~ / inherited /) { if (side == "S") inh[cur["S"]] = 1; next }
+        acl[side, cur[side]] = acl[side, cur[side]] "|" e
+        seen[cur[side]] = 1
+        next }
+      { cur[side] = key(line, side); seen[cur[side]] = 1 }
+      END {
+        for (k in xs) {
+          split(k, b, SUBSEP)
+          if (!(("D", b[1], b[2]) in x)) print "xattr\t" b[1] "\t" b[2] " missing"
+          else if (x["S", b[1], b[2]] != x["D", b[1], b[2]]) print "xattr\t" b[1] "\t" b[2] " size"
+        }
+        for (k in seen) if (acl["S", k] != acl["D", k]) print "acl\t" k
+        for (k in inh) print "not-carried\t" k "\tinherited acl"
+      }' >> "$w/report"
+  fi
+
+  # Content: one shasum pass per side, aligned by order. shasum escapes a
+  # name holding a newline or backslash with a leading backslash.
+  if [ "$checksum" = true ] && [ -s "$w/s.files" ]; then
+    xargs -0 shasum -a 256 < "$w/s.files" 2>/dev/null | awk '{ h = $1; sub(/^\\/, "", h); print h }' > "$w/s.sum"
+    xargs -0 shasum -a 256 < "$w/d.files" 2>/dev/null | awk '{ h = $1; sub(/^\\/, "", h); print h }' > "$w/d.sum"
+    n=$(wc -l < "$w/f.names" | tr -d ' ')
+    if [ "$(wc -l < "$w/s.sum" | tr -d ' ')" != "$n" ] ||
+       [ "$(wc -l < "$w/d.sum" | tr -d ' ')" != "$n" ]; then
+      error_msg "vera_tree_verify: could not read every file for the content compare"
+      return 2
+    fi
+    paste "$w/s.sum" "$w/d.sum" "$w/f.names" | awk -F'\t' '$1 != $2 { print "content\t" $3 }' >> "$w/report"
+  fi
+
+  [ -s "$w/report" ] || return 0
+  sort -t "$(printf '\t')" -k2,2 -k1,1 "$w/report"
+  awk -F'\t' '$1 != "not-carried" { f = 1 } END { exit !f }' "$w/report" && return 1
+  return 0
+}
