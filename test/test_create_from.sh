@@ -150,8 +150,8 @@ refuse() {  # <label> <expected message part> <args...>
   absent "$label: no volume dir" "$H/volume"
 }
 refuse "--from with --vault" "cannot be combined with --vault" --from "$H/src" --vault
-refuse "--clone" "--clone <container> is not supported yet" --clone foo bar
-refuse "--on" "--on <target> is not supported yet" --from "$H/src" --on nas
+refuse "--clone without --on" "--clone <name> needs a destination" --clone foo bar
+refuse "--from with --on" "--from <path> --on <target> is not supported yet" --from "$H/src" --on nas
 refuse "host:name" "--from <host>:<name> is not supported yet" --from mini:notes
 refuse "--replace without --from" "apply only with --from" -s 10M --replace foo
 refuse "missing source" "is not a readable directory" --from "$H/nope"
@@ -291,12 +291,17 @@ contains "mount failure: reason" "$OUT" "could not mount"
 check "mount failure: no dismount" "$(grep -c -- --dismount "$LOG")" 0
 check "mount failure: source untouched" "$([ -d "$H/notes" ] && [ ! -L "$H/notes" ] && echo yes)" yes
 
-echo "plain create is unchanged"
+echo "plain create ends like --from; --unmount dismounts"
 new_home plain
 run -s 10M plain
 check "plain create rc" "$RC" 0
-check "plain create dismounts" "$(grep -c -- --dismount "$LOG")" 1
-absent "plain create makes no link" "$H/plain"
+check "plain create does not dismount" "$(grep -c -- --dismount "$LOG")" 0
+check "plain create links" "$(readlink "$H/plain")" "$H/mount/plain/plain"
+new_home plainu
+run -s 10M plainu --unmount
+check "plain create --unmount rc" "$RC" 0
+check "plain create --unmount dismounts" "$(grep -c -- --dismount "$LOG")" 1
+absent "plain create --unmount makes no link" "$H/plainu"
 
 if [ "$FAILED" -ne 0 ]; then
   echo "test_create_from: FAILED"

@@ -4,8 +4,9 @@
 
 vera_unison is a set of macOS shell tools for keeping encrypted
 home-directory data in sync between machines without trusting a cloud
-service. A single `vera` command creates VeraCrypt containers (empty, or
-filled from an existing directory), mounts and retires them, syncs directories into them with Unison, and diagnoses or
+service. A single `vera` command creates VeraCrypt containers (empty,
+filled from an existing directory, or copied from another Mac running
+vera), mounts and retires them, syncs directories into them with Unison, and diagnoses or
 smoke-tests the result. There are two ways to deploy it: with the
 containers on a portable SSD that travels between machines, or with the
 containers on a remote host that the local machine syncs to over SSH. It
@@ -35,8 +36,9 @@ brew install dugal/tap/vera-unison    # installs unison automatically
 Syncing a container with a copy of it on an SSD, end to end:
 
 ```bash
-# 1. Create a 5G encrypted container named 'mydata' (lands in ~/volume/)
-vera create -s 5G mydata
+# 1. Create a 5G encrypted container named 'mydata' (lands in ~/volume/);
+#    --unmount leaves it dismounted, so the file can be copied
+vera create -s 5G mydata --unmount
 
 # 2. Copy the container file to your SSD's volume/ directory
 mkdir -p /Volumes/mySSD/volume
@@ -66,7 +68,10 @@ header. `vera unmount mySSD` dismounts every container mounted from the SSD
 and then ejects it, unless a dismount fails, you declined one under `-i`, or
 you passed `-n`; the local copy stays mounted, and `vera unmount` with no SSD
 name dismounts it. Another Mac joins the same way: copy the container file
-from the SSD into that Mac's `~/volume/`, then mount both copies there.
+from the SSD into that Mac's `~/volume/`, then mount both copies there. Or,
+if both Macs run vera and reach each other over ssh, copy it directly with
+`vera create --clone mydata --on <host>:` (see "Clone a container to or from
+another Mac").
 
 To confirm your install works before you trust it with real data, see
 "Verify your installation" just below. `vera --help` lists the subcommands;
@@ -135,8 +140,8 @@ default for both commands remains an interactive prompt.
 
 | Subcommand | Description |
 |---|---|
-| `vera create` | Create a new VeraCrypt container of a given size and initialize its top-level directory and `.unison` state directory. `--from <path>` sizes the container from a local directory tree, copies the tree in and leaves it mounted (see "Create a container from an existing directory"). `--vault` creates this machine's state vault instead (see "The state vault") |
-| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory |
+| `vera create` | Create a new VeraCrypt container of a given size, initialize its top-level directory and `.unison` state directory, and leave it mounted and linked at `~/<name>` (`--unmount` to dismount it instead). `--from <path>` sizes the container from a local directory tree, copies the tree in and leaves it mounted (see "Create a container from an existing directory"). `--clone` copies a container to or from another Mac running vera (see "Clone a container to or from another Mac"). `--vault` creates this machine's state vault instead (see "The state vault") |
+| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory. It never links over something already at `<base>/<name>` (a real folder or file, or a link to somewhere else): it leaves that alone with a warning, keeps the container mounted, and exits 1 listing every container it could not link. Move the entry aside and run `vera mount` again. A clone's first mount also resets its copied pair state |
 | `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
 | `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
 | `vera diag` | Read-only diagnostics: `sync` compares vera sync's last-sync record for each target against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
@@ -162,15 +167,32 @@ which were removed in v3.0.0 and now exit 1 naming the replacement.
 vera create -s 5G mydata
 ```
 
-Creates a 5G VeraCrypt container named `mydata` in `~/volume/`, mounts
-it briefly to initialize a `mydata/` top-level directory inside, then
-unmounts. By default the container uses AES encryption, the `sha512`
+Creates a 5G VeraCrypt container named `mydata` in `~/volume/`,
+initializes a `mydata/` top-level directory inside, and leaves it
+mounted at `~/mount/mydata` with `~/mydata` linked to that directory,
+ready to use. By default the container uses AES encryption, the `sha512`
 hash, and an HFS+ filesystem (VeraCrypt's `--encryption`, `--hash`, and
 `--filesystem` defaults for this tool).
 
-Move the resulting container file (`~/volume/mydata`) to wherever it
-will live -- the `volume/` directory of a portable SSD for the SSD
-workflow, or its eventual home on a remote host for the SSH workflow.
+`~/mydata` must be free: when it already exists (a directory, a file or
+any symlink), `vera create` refuses before creating anything. A leftover
+link from a container that is gone is removed by `vera clean`. The name
+must not contain `.`, `/` or whitespace.
+
+To copy the container file elsewhere -- the `volume/` directory of a
+portable SSD for the SSD workflow, or a remote host for the SSH
+workflow -- it must not be mounted. Create it with `--unmount`, which
+dismounts it at the end and leaves `~/mydata` for the next `vera mount`
+to link, or run `vera unmount` before copying:
+
+```bash
+vera create -s 5G mydata --unmount
+cp ~/volume/mydata /Volumes/mySSD/volume/
+```
+
+If the final dismount fails, `vera create` says the container is still
+mounted, names the mount point and exits 1; the container file is fine,
+and `vera unmount` dismounts it.
 
 ### Create a container from an existing directory
 
@@ -206,8 +228,9 @@ container file. A pre-scan also refuses, listing each entry, when the tree
 holds FIFOs, sockets, devices, unreadable entries, or files whose own ACL
 denies delete: `ditto` either hangs on these or silently drops them. Move or
 remove them and run again. `--from` with `--vault` is an error, and the
-cross-machine forms (`--from <host>:<name>`, `--clone`, `--on`) are refused
-as not supported yet.
+cross-machine forms (`--from <host>:<name>`, `--from ... --on`) are refused
+as not supported yet; copying an existing container to another machine is
+`--clone` (next section).
 
 **What the copy keeps.** The copy is complete (the sync ignores such as
 `.git` and `node_modules` do not apply) and carries modes, BSD flags,
@@ -244,6 +267,66 @@ fresh, as a new pair.
 `--dry-run` measures the tree for real and prints the entry count, the
 need, the container size, the free-space result and the plan, and changes
 nothing.
+
+### Clone a container to or from another Mac
+
+```bash
+vera create --clone mini:notes --dry-run   # check both ends, show the plan
+vera create --clone mini:notes             # pull: copy 'notes' from mini to here
+vera create --clone notes --on mini:       # push: copy 'notes' from here to mini
+```
+
+`--clone` copies an existing container file, block for block, between two
+Macs that both run vera, over ssh. The copy keeps the source's name, because
+`vera sync` pairs containers by name. Use it to start a pairing with a
+machine that does not have the container yet, without copying the files
+inside it one by one.
+
+**Pull** (`--clone <host>:<name>`) copies `~/volume/<name>` from `<host>`
+into `~/volume` here, then mounts it, resets its pair state (below) and
+links `~/<name>`, so it ends ready to sync like `--from`. Mounting needs the
+source's password and sudo. **Push** (`--clone <name> --on <host>:`) copies
+a container from here into `~/volume` on `<host>` and stops there: run
+`vera mount` on `<host>` next, then `vera sync -r <host>` from here. A push
+needs no password, since nothing is mounted.
+
+**Same key.** The copy is the same encrypted volume: it shares the source's
+master key and password, so one captured key unlocks both. `vera create
+--from` makes a container with a new key instead.
+
+**Pair state.** A container carries the state Unison keeps for its pairings
+(`~/mount/<name>/.unison`), and that state belongs to the source. The copy's
+state is emptied on its first mount: a pull does it straight away; a push
+leaves a marker file, `~/volume/.<name>.vera-clone`, on `<host>`, and the
+first `vera mount` there empties the state and removes the marker. Until
+then `vera sync` refuses the name on either end
+(`refused: clone not reset ...`). The first sync between the two copies
+then starts fresh and finds nothing to transfer. `vera delete` removes a
+marker with its container, and `vera clean` deletes a marker whose
+container is gone.
+
+**Refused before anything is copied.** The source is mounted (dismount it
+with `vera unmount` on its machine); there is no such container; the
+destination already has a container of that name, a non-empty
+`~/mount/<name>`, or anything at `~/<name>`; the destination has too little
+free space; the other machine is not macOS, cannot be reached with ssh key
+authentication, or runs a vera older than v3.4.0; the name is `vera-state`
+(the state vault is never cloned) or holds anything but letters, digits,
+`_` and `-`; a name after the options differs from the source's. `-s`,
+`--from` and `--vault` do not combine with `--clone`, and `--on <SSD_NAME>`
+is not supported yet.
+
+**The copy is checked.** It goes over `rsync --partial` to a hidden temp
+name at the destination, resumes up to three times if the connection
+drops, and is compared by sha256 on both ends; only a match is renamed into
+place. On a failure or Ctrl-C the temp copy is removed (or named, if the
+other machine cannot be reached) and the source is never changed. A pull
+whose mount step fails keeps the verified copy with its marker and says so:
+`vera mount` finishes it.
+
+If `vera` is not on the PATH a non-interactive ssh session sees on the
+other machine, set `VERA_REMOTE_VERA` to its full path, for example
+`VERA_REMOTE_VERA=/opt/homebrew/bin/vera`.
 
 ---
 

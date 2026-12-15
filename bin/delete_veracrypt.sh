@@ -84,7 +84,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.3.0"
+VERSION="v3.4.0"
 
 DEBUG_LEVEL=0
 INTERACTIVE=false
@@ -535,6 +535,10 @@ while [ "$i" -lt "${#NAMES[@]}" ]; do
   # 2. Container file, mount dir, symlink.
   failed=""
   run_cmd_with_optional_sudo false rm -f "$file" || failed="container file"
+  # A clone not yet mounted here still has its marker; it goes with the file.
+  if [ -z "$failed" ] && [ -f "$(clone_marker_path "$VOLUME_DIR" "$name")" ]; then
+    run_cmd_with_optional_sudo false rm -f "$(clone_marker_path "$VOLUME_DIR" "$name")" || failed="clone marker"
+  fi
   if [ -z "$failed" ] && [ -d "$MOUNT_DIR/$name" ] && [ ! -L "$MOUNT_DIR/$name" ]; then
     # rmdir, never rm -r: after the dismount the mount point is empty; if it
     # is not, whatever is there is not the container's and is left.

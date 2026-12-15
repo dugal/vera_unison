@@ -225,8 +225,7 @@ resolve_repo_state() {
     2)
       warn_msg "Refusing '$dir_name': its unison state directory '$(container_state_dir "$dir_name" "$HOME_DIR")' does not exist, and vera no longer syncs a container against the plaintext unison directory."
       warn_msg "container $dir_name not fully initialized. unmount and remount using vera mount"
-      record_outcome "$dir_name" "refused: no state directory"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "refused: no state directory"
       return 1 ;;
   esac
 
@@ -285,20 +284,17 @@ resolve_plain_state() {
     no-vault)
       warn_msg "Refusing '$dir_name': this node has no state vault, and vera no longer keeps a plain (-d) directory's unison state in plaintext."
       warn_msg "Create one with 'vera create --vault', mount it with 'vera mount', then sync again."
-      record_outcome "$dir_name" "refused: no state vault"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "refused: no state vault"
       return 1 ;;
     no-state-dir)
       warn_msg "Refusing '$dir_name': the state vault is mounted but has no state directory '$(vault_state_dir "$HOME_DIR")'."
       warn_msg "state vault not fully initialized. unmount and remount using vera mount"
-      record_outcome "$dir_name" "refused: no state directory"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "refused: no state directory"
       return 1 ;;
     vault-unmounted)
       warn_msg "Skipping '$dir_name': this node's state vault ('$HOME_DIR/$VAULT_NAME') is not mounted."
       warn_msg "Its unison state may live in the vault, and syncing without it would start from an empty archive set. Mount it ('vera mount') and sync again."
-      record_outcome "$dir_name" "skipped: state vault not mounted"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "skipped: state vault not mounted"
       return 1 ;;
   esac
   return 0
@@ -346,14 +342,12 @@ resolve_remote_state() {
     4)
       warn_msg "Refusing '$dir_name': $host has no unison state directory for it, and vera no longer lets unison create one or fall back to plaintext there."
       warn_msg "On $host, container $dir_name not fully initialized. unmount and remount using vera mount"
-      record_outcome "$dir_name" "refused: no state directory on $host"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "refused: no state directory on $host"
       return 1 ;;
     *)
       warn_msg "Skipping '$dir_name': could not probe where $host keeps its unison archives for it."
       warn_msg "Syncing without knowing would risk pointing $host at an empty archive directory. Check ssh to $host and re-run."
-      record_outcome "$dir_name" "skipped: remote state probe failed"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "skipped: remote state probe failed"
       return 1 ;;
   esac
   return 0
@@ -413,8 +407,7 @@ resolve_remote_state_d_peer() {
   if ! probe=$(remote_d_peer_probe "$host" "$dir_name"); then
     warn_msg "Skipping '-d $dir_name': could not probe where $host keeps its unison archives for it."
     warn_msg "Syncing without knowing would risk pointing $host at an empty archive set. Check ssh to $host and re-run."
-    record_outcome "$dir_name" "skipped: remote state probe failed"
-    ANY_FAILED=true
+    refuse_repo "$dir_name" "skipped: remote state probe failed"
     return 1
   fi
   read -r kind vkind vex vmp vlm <<< "$probe"
@@ -456,14 +449,12 @@ place_plain_peer() {
     no-state-dir)
       warn_msg "Refusing '$dir_name': $host has its state vault mounted but no state directory in it."
       warn_msg "On $host, state vault not fully initialized. unmount and remount using vera mount"
-      record_outcome "$dir_name" "refused: no state directory on $host"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "refused: no state directory on $host"
       return 1 ;;
     vault-unmounted)
       warn_msg "Skipping '$dir_name': $host has a state vault that is not mounted."
       warn_msg "Its side of the pair may keep its unison state there; syncing without it would point $host at an empty archive set. Run 'vera mount' on $host and sync again."
-      record_outcome "$dir_name" "skipped: remote state vault not mounted"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "skipped: remote state vault not mounted"
       return 1 ;;
     no-vault)
       # The lock close's one remote bypass is an explicit operator choice
@@ -484,8 +475,7 @@ place_plain_peer() {
       warn_msg "Refusing '$dir_name': $host has no state vault, and vera no longer keeps a plain side's unison state in plaintext."
       warn_msg "On $host: 'vera create --vault', then 'vera mount'; then sync again."
       warn_msg "Or, to keep $host's side of '$dir_name' in its plaintext unison directory, add '--allow-unvaulted-peer'."
-      record_outcome "$dir_name" "refused: no state vault on $host"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "refused: no state vault on $host"
       return 1 ;;
   esac
   return 0
@@ -502,8 +492,7 @@ refuse_container_to_plain() {
   local dir_name="$1" where="$2"
   warn_msg "Refusing to sync '$dir_name': '\$HOME/$dir_name' is a VeraCrypt container here, but $where is a plain, unencrypted directory."
   warn_msg "Syncing would write the container's decrypted content there. If that is intended, add '--plain-peer $dir_name'."
-  record_outcome "$dir_name" "skipped: container to plain needs --plain-peer"
-  ANY_FAILED=true
+  refuse_repo "$dir_name" "skipped: container to plain needs --plain-peer"
 }
 note_container_to_plain() {
   local dir_name="$1" where="$2"
@@ -543,8 +532,7 @@ resolve_remote_state_plain_peer() {
   if ! probe=$(remote_d_peer_probe "$host" "$dir_name"); then
     warn_msg "Skipping '$dir_name': could not probe where $host keeps its unison archives for it."
     warn_msg "Syncing without knowing would risk pointing $host at an empty archive set. Check ssh to $host and re-run."
-    record_outcome "$dir_name" "skipped: remote state probe failed"
-    ANY_FAILED=true
+    refuse_repo "$dir_name" "skipped: remote state probe failed"
     return 1
   fi
   read -r kind vkind vex vmp vlm <<< "$probe"
@@ -552,8 +540,7 @@ resolve_remote_state_plain_peer() {
     link|dangling)
       warn_msg "Refusing to sync '$dir_name': it is declared plain on $host (--plain-peer $dir_name), but \$HOME/$dir_name there is a symlink ($kind), not a plain directory."
       warn_msg "A symlink there is a VeraCrypt mount point, mounted or not. Drop '--plain-peer $dir_name', or remove the symlink on $host."
-      record_outcome "$dir_name" "skipped: peer not plain"
-      ANY_FAILED=true
+      refuse_repo "$dir_name" "skipped: peer not plain"
       return 1 ;;
   esac
   place_plain_peer "$dir_name" "$host" "$vkind" "$vex" "$vmp" "$vlm" "$vault_mounted"
@@ -574,8 +561,7 @@ refuse_lagging() {
   sides=$(lagging_sides)
   warn_msg "Refusing '$dir_name': its unison state is still in a plaintext unison directory on: $sides. vera no longer syncs against a plaintext unison directory."
   warn_msg "Run 'vera clean' on each listed node to remove that plaintext state; the next sync starts fresh."
-  record_outcome "$dir_name" "refused: plaintext unison state ($sides)"
-  ANY_FAILED=true
+  refuse_repo "$dir_name" "refused: plaintext unison state ($sides)"
   return 1
 }
 
@@ -620,7 +606,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v3.3.0"
+VERSION="v3.4.0"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.
@@ -633,6 +619,18 @@ record_outcome() {
   OUTCOME_NAMES+=("$1")
   OUTCOME_STATUSES+=("$2")
   OUTCOME_DIAGS+=("${3:-}")
+}
+
+# refuse_repo <name> <status>: a repo vera declines to sync that fails the
+# run -- "refused: <why>" for a placement vera will not accept, "skipped:
+# <why>" for one it cannot decide safely. Records the summary line and
+# fails the run in one call, so a refusal cannot exit 1 without its name in
+# the summary. The caller prints its own warnings and then skips the repo
+# (return 1 / continue). A skip that does not fail the run (declined,
+# source missing) uses record_outcome directly.
+refuse_repo() {
+  record_outcome "$1" "$2"
+  ANY_FAILED=true
 }
 
 # Diagnostic signal patterns, as one already-lowercased ERE.
@@ -1097,8 +1095,39 @@ if [ "$ADD_VERSIONNO" = true ]; then
   UNISON_FLAGS+=("-addversionno")
 fi
 
+# A clone whose first mount has not happened on its machine still holds the
+# pair state it was copied with, which belongs to its source's pairs. Read
+# the clone markers once per run, here and on the far side, and refuse a
+# marked name until vera mount there resets it.
+LOCAL_CLONE_MARKERS=$(clone_marker_names "$HOME_DIR/volume")
+PEER_CLONE_MARKERS=""
+PEER_CLONE_WHERE=""
+if [ "$REMOTE_MODE" = true ]; then
+  PEER_CLONE_MARKERS=$(remote_clone_marker_names "$REMOTE_HOST" 2>/dev/null)
+  PEER_CLONE_WHERE="on $REMOTE_HOST"
+elif [ -n "$BASE_DIR" ] && [ -d "$BASE_DIR/volume" ]; then
+  PEER_CLONE_MARKERS=$(clone_marker_names "$BASE_DIR/volume")
+  PEER_CLONE_WHERE="on $BASE_DIR"
+fi
+name_in_list() {  # <newline-separated list> <name>
+  printf '%s\n' "$1" | grep -Fqx -- "$2"
+}
+
 for dir_name in "${DIRS_TO_SYNC[@]}"; do
   source_dir="$HOME_DIR/$dir_name"
+
+  if name_in_list "$LOCAL_CLONE_MARKERS" "$dir_name"; then
+    warn_msg "Refusing to sync '$dir_name': it is a clone whose copied pair state has not been reset on this machine. Run 'vera unmount', then 'vera mount', which resets it."
+    refuse_repo "$dir_name" "refused: clone not reset (run vera mount)"
+    echo
+    continue
+  fi
+  if name_in_list "$PEER_CLONE_MARKERS" "$dir_name"; then
+    warn_msg "Refusing to sync '$dir_name': it is a clone whose copied pair state has not been reset $PEER_CLONE_WHERE. Run 'vera mount' there first; it resets it."
+    refuse_repo "$dir_name" "refused: clone not reset $PEER_CLONE_WHERE (run vera mount there)"
+    echo
+    continue
+  fi
 
   is_additional=false
   if [[ " ${ADDITIONAL_DIRS[*]} " == *" $dir_name "* ]]; then
@@ -1354,7 +1383,7 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       record_outcome "$dir_name" dry-run
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then
       record_outcome "$dir_name" ok
-      # Rule 7: refresh this pair's record from observed state.
+      # Refresh this pair's sync record from observed state.
       l_hash=$(capture_local_archive_hash "$REPO_UNISON_DIR")
       if [ "$REPO_REMOTE_DICTATED" = true ]; then
         r_hash=$(capture_remote_archive_hash "$REMOTE_HOST" "$(remote_state_dir_expr "$REPO_REMOTE_STATE_NAME")")
@@ -1381,8 +1410,7 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
         if [ -L "$dest_dir" ]; then
           warn_msg "Refusing to sync '$dir_name': it is declared plain on the SSD (--plain-peer $dir_name), but '$dest_dir' is a symlink, not a plain directory."
           warn_msg "A symlink there is the SSD's container mount point, mounted or not. Drop '--plain-peer $dir_name', or remove the symlink."
-          record_outcome "$dir_name" "skipped: peer not plain"
-          ANY_FAILED=true
+          refuse_repo "$dir_name" "skipped: peer not plain"
           echo
           continue
         fi
@@ -1468,7 +1496,7 @@ for dir_name in "${DIRS_TO_SYNC[@]}"; do
       record_outcome "$dir_name" dry-run
     elif [ "$LAST_UNISON_RC" -eq 0 ]; then
       record_outcome "$dir_name" ok
-      # Rule 7: refresh this pair's record from observed state.
+      # Refresh this pair's sync record from observed state.
       # Local SSD mode has no separate remote; remote_archive_hash stays empty.
       l_hash=$(capture_local_archive_hash "$REPO_UNISON_DIR")
       [ -n "$REPO_RECORD" ] && { write_sync_record "$REPO_UNISON_DIR" "$dir_name" "$source_dir" "$dest_dir" "$local_unison_ver" "$l_hash" "" || true; }

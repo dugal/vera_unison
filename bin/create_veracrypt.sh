@@ -3,18 +3,31 @@
 # create_veracrypt.sh
 #
 # Purpose:
-#   Creates a VeraCrypt container of specified size, mounts it,
-#   initializes a directory, then unmounts.
+#   Creates a VeraCrypt container of specified size, mounts it, initializes
+#   its top-level directory and unison state directory, and leaves it
+#   mounted and linked at ~/<name>. With --unmount it dismounts at the end
+#   instead, for copying the container file elsewhere; the link is then made
+#   by the next vera mount.
 #
 #   With --from <path>: measures a local directory tree, creates a
 #   container sized to hold it, copies the tree in with ditto, verifies the
 #   copy, and leaves the container mounted and linked at ~/<name>.
 #
+#   With --clone: block-copies a container to or from another macOS vera
+#   node over ssh (see the --clone block below).
+#
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} -s <size> [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run] [-h] <container_name>"
+  echo "Usage: ${VERA_PROG:-$0} -s <size> [--unmount] [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run] [-h] <container_name>"
   echo "       ${VERA_PROG:-$0} --from <path> [-s <size>] [--replace] [--checksum] [-v <dir>] [-m <dir>] [--stdin] [--debug|--dry-run] [<container_name>]"
+  echo "       ${VERA_PROG:-$0} --clone <host>:<name> [--stdin] [--debug|--dry-run]"
+  echo "       ${VERA_PROG:-$0} --clone <name> --on <host>: [--debug|--dry-run]"
   echo "       ${VERA_PROG:-$0} --vault [-s <size>] [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run]"
+  echo "  (plain form)       Create an empty container, initialize its top-level"
+  echo "                     directory, and leave it mounted at ~/mount/<name> and"
+  echo "                     linked at ~/<name>. Refused before anything is created"
+  echo "                     when ~/<name> already exists (a directory, a file or"
+  echo "                     any link)."
   echo "  -s <size>          Container size (e.g., 10M, 1G); with --vault, default 256M;"
   echo "                     with --from, optional and refused when smaller than the"
   echo "                     size the tree needs"
@@ -32,6 +45,26 @@ usage() {
   echo "                     copy is verified, rename it to ~/<name>.pre-vera and put"
   echo "                     the container's link in its place. Nothing is deleted."
   echo "  --checksum         With --from, also compare every file's content"
+  echo "  --unmount          Plain form only: dismount the container at the end"
+  echo "                     instead of leaving it mounted and linked, so the"
+  echo "                     container file can be copied elsewhere (an SSD's"
+  echo "                     volume/, another host). ~/<name> must still be free:"
+  echo "                     the next vera mount links it."
+  echo "  --clone <host>:<name>"
+  echo "                     Copy container <name> from <host> (another macOS vera"
+  echo "                     node, over ssh) to this machine, block for block, and"
+  echo "                     leave it mounted and linked at ~/<name> with its pair"
+  echo "                     state reset. Needs the source's password and sudo. The"
+  echo "                     source must be dismounted; it is never changed."
+  echo "  --clone <name> --on <host>:"
+  echo "                     Copy local container <name> to ~/volume on <host> and"
+  echo "                     mark it as a clone; run vera mount on <host> next (it"
+  echo "                     resets the copied pair state). Needs no password."
+  echo "                     A clone keeps its source's name and shares its master"
+  echo "                     key and password; --from makes a new key. Names may hold"
+  echo "                     only letters, digits, '_' and '-'. vera on <host> must"
+  echo "                     be v3.4.0 or later (VERA_REMOTE_VERA names it when it"
+  echo "                     is not on the non-interactive ssh PATH)."
   echo "  --vault            Create this node's state vault, the container named"
   echo "                     'vera-state' that holds the unison state of plain"
   echo "                     (-d) directories. Takes no container_name; the name"
@@ -50,8 +83,11 @@ usage() {
   echo "  container_name     filename of veracrypt container to create"
   echo "Examples:"
   echo "  ${VERA_PROG:-$0} -s 5G personal"
+  echo "  ${VERA_PROG:-$0} -s 5G personal --unmount"
   echo "  ${VERA_PROG:-$0} --from ~/projects/notes"
   echo "  ${VERA_PROG:-$0} --from ~/notes --replace"
+  echo "  ${VERA_PROG:-$0} --clone mini:notes"
+  echo "  ${VERA_PROG:-$0} --clone notes --on mini:"
   echo "  ${VERA_PROG:-$0} --vault"
 }
 
@@ -73,7 +109,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.3.0"
+VERSION="v3.4.0"
 
 # Default variables
 VOLUME_DIR="volume"
@@ -98,6 +134,11 @@ FROM_GIVEN=false
 FROM_SRC=""
 REPLACE=false
 CHECKSUM=false
+UNMOUNT_AT_END=false
+CLONE_GIVEN=false
+CLONE_SRC=""
+ON_GIVEN=false
+ON_TARGET=""
 _args=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -113,8 +154,16 @@ while [ $# -gt 0 ]; do
     --from=*) FROM_GIVEN=true; FROM_SRC="${1#--from=}" ;;
     --replace) REPLACE=true ;;
     --checksum) CHECKSUM=true ;;
-    --clone|--clone=*) refuse_not_yet "--clone <container>" ;;
-    --on|--on=*) refuse_not_yet "--on <target>" ;;
+    --unmount) UNMOUNT_AT_END=true ;;
+    --clone|--on)
+      if [ $# -lt 2 ]; then
+        error_msg "$1 needs a value."
+        exit 1
+      fi
+      if [ "$1" = --clone ]; then CLONE_GIVEN=true; CLONE_SRC="$2"; else ON_GIVEN=true; ON_TARGET="$2"; fi
+      shift ;;
+    --clone=*) CLONE_GIVEN=true; CLONE_SRC="${1#--clone=}" ;;
+    --on=*) ON_GIVEN=true; ON_TARGET="${1#--on=}" ;;
     --) _args+=("$@"); break ;;
     *) _args+=("$1") ;;
   esac
@@ -146,6 +195,9 @@ if [ "$FROM_GIVEN" = false ]; then
   fi
 elif [ "$VAULT_MODE" = true ]; then
   error_msg "--from cannot be combined with --vault: the state vault is created empty."
+  exit 1
+elif [ "$UNMOUNT_AT_END" = true ]; then
+  error_msg "--unmount applies only to a plain create: --from leaves the container mounted and linked."
   exit 1
 fi
 
@@ -189,6 +241,358 @@ fmt_mb() {
 
 # veracrypt writes 256K of headers beyond the volume (measured on real containers).
 VC_HEADER_BYTES=262144
+
+# ---------------------------------------------------------------------------
+# --clone: block-copy a container between two macOS vera nodes.
+#
+#   pull  --clone <host>:<name>         remote container -> here; ends
+#                                       mounted and linked, pair state reset
+#   push  --clone <name> --on <host>:   local container -> <host>; stops at
+#                                       copied, marked for reset at its
+#                                       first mount there
+#
+# Every refusal happens before anything is copied. The copy goes to a
+# dotfile temp name at the destination (vera mount ignores dotfiles), is
+# checked by sha256 on both ends, and is renamed into place only on a match,
+# after the clone marker is written, so no placed copy is ever unmarked. The
+# source is never touched. Remote work is one POSIX sh script per round
+# trip with every value shell-quoted; names are restricted to letters,
+# digits, '_' and '-' because rsync's remote-path quoting differs between
+# rsync versions and openrsync.
+# ---------------------------------------------------------------------------
+
+# The remote vera, for a peer whose non-interactive PATH lacks it.
+VERA_REMOTE_VERA="${VERA_REMOTE_VERA:-vera}"
+# The first release whose vera mount resets a clone and whose vera sync
+# refuses one; the other machine must run it or later.
+CLONE_MIN_VERSION="v3.4.0"
+
+# 0 when <have> is a vX.Y.Z release at or above <want>. Anything else -- an
+# unstamped dev build, an empty answer -- is not.
+version_at_least() {
+  case "$1" in
+    v[0-9]*.[0-9]*.[0-9]*) ;;
+    *) return 1 ;;
+  esac
+  awk -v a="${1#v}" -v b="${2#v}" 'BEGIN {
+    split(a, x, "."); split(b, y, ".")
+    for (i = 1; i <= 3; i++) {
+      if (x[i] + 0 > y[i] + 0) exit 0
+      if (x[i] + 0 < y[i] + 0) exit 1
+    }
+    exit 0
+  }'
+}
+CLONE_SSH=(ssh -o BatchMode=yes)
+
+clone_refuse() {
+  error_msg "$1"
+  exit 1
+}
+
+# Run a POSIX sh script on <host> (one round trip).
+clone_remote_sh() {
+  "${CLONE_SSH[@]}" "$1" "sh -c $(shell_quote "$2")"
+}
+
+# POSIX sh script printing key=value facts about container <name> under
+# $HOME on the machine that runs it. <vera> is the vera command whose
+# version to report, or empty to skip that question.
+clone_probe_sh() {
+  local nq vq
+  nq=$(shell_quote "$1")
+  vq=$(shell_quote "${2:-}")
+  cat <<EOF
+n=$nq
+vera=$vq
+v="\$HOME/volume"; m="\$HOME/mount/\$n"; l="\$HOME/\$n"
+echo "os=\$(uname -s)"
+f=""
+for c in "\$v/\$n" "\$v/\$n".*; do
+  [ -f "\$c" ] || continue
+  e=\${c#"\$v/\$n"}; e=\${e#.}
+  case "\$e" in *.*) continue ;; esac
+  f="\$c"; break
+done
+echo "file=\${f##*/}"
+[ -n "\$f" ] && echo "size=\$(stat -f %z "\$f")"
+if veracrypt --text --list 2>/dev/null | awk -v f="\$f" -v m="\$m" '(f != "" && \$2 == f) || \$NF == m { found = 1 } END { exit !found }'; then
+  echo mounted=yes
+else
+  echo mounted=no
+fi
+if [ -d "\$m" ]; then
+  if [ -n "\$(ls -A "\$m" 2>/dev/null)" ]; then echo mountdir=nonempty; else echo mountdir=empty; fi
+else
+  echo mountdir=absent
+fi
+if [ -L "\$l" ]; then echo "link=link:\$(readlink "\$l")"; elif [ -e "\$l" ]; then echo link=occupied; else echo link=free; fi
+p="\$v"; while [ ! -e "\$p" ] && [ "\$p" != / ]; do p=\$(dirname "\$p"); done
+echo "free=\$(df -k -P "\$p" 2>/dev/null | awk 'NR == 2 { printf "%.0f", \$4 * 1024 }')"
+if [ -n "\$vera" ]; then
+  echo "version=\$("\$vera" --version 2>/dev/null)"
+fi
+EOF
+}
+
+# Value of <key> in probe output <facts>.
+clone_fact() {
+  printf '%s\n' "$1" | sed -n "s/^$2=//p" | head -1
+}
+
+clone_sha256_local() {
+  shasum -a 256 "$1" | awk '{ print $1 }'
+}
+
+# sha256 of $HOME/volume/<file> on <host>.
+clone_sha256_remote() {
+  clone_remote_sh "$1" "shasum -a 256 \"\$HOME/volume\"/$(shell_quote "$2")" | awk '{ print $1 }'
+}
+
+# rsync <src> <dst> with --partial, up to three attempts, so a dropped
+# connection resumes from what already arrived.
+clone_rsync() {
+  local i=1
+  while :; do
+    if run_cmd_with_optional_sudo false rsync -e "${CLONE_SSH[*]}" --partial "$1" "$2"; then
+      return 0
+    fi
+    [ "$i" -ge 3 ] && return 1
+    i=$((i + 1))
+    warn_msg "The copy was interrupted; resuming (attempt $i of 3)..."
+  done
+}
+
+if [ "$CLONE_GIVEN" = true ]; then
+  [ "$FROM_GIVEN" = true ] && clone_refuse "--from and --clone cannot be combined: --from makes a new container, --clone copies one."
+  [ "$VAULT_MODE" = true ] && clone_refuse "--clone cannot be combined with --vault: the state vault is never cloned."
+  [ -n "$SIZE" ] && clone_refuse "-s does not apply to --clone: the copy is the size of its source."
+  [ "$UNMOUNT_AT_END" = true ] && clone_refuse "--unmount does not apply to --clone: a pull ends mounted and linked, a push mounts nothing."
+
+  case "$CLONE_SRC" in
+    *:*)
+      CLONE_DIR=pull
+      CLONE_HOST="${CLONE_SRC%%:*}"
+      CLONE_NAME="${CLONE_SRC#*:}"
+      if [ "$ON_GIVEN" = true ]; then
+        clone_refuse "--clone <host>:<name> copies to this machine and takes no --on. Copying between two other machines is not supported: run vera create on one of them."
+      fi
+      ;;
+    *)
+      CLONE_DIR=push
+      CLONE_NAME="$CLONE_SRC"
+      [ "$ON_GIVEN" = true ] || clone_refuse "--clone <name> needs a destination: --on <host>: (or give --clone <host>:<name> to copy from <host> to here)."
+      case "$ON_TARGET" in
+        *:) CLONE_HOST="${ON_TARGET%:}" ;;
+        *:*) clone_refuse "--on <host>: takes no path after the ':'; the copy always goes to ~/volume on <host>." ;;
+        *) refuse_not_yet "--clone <name> --on <SSD_NAME>" ;;
+      esac
+      ;;
+  esac
+
+  case "$CLONE_HOST" in
+    ''|-*|*[!A-Za-z0-9._@-]*)
+      clone_refuse "'$CLONE_HOST' is not a host vera can clone to or from: use an ssh host name or alias (letters, digits, '.', '_', '-', '@')." ;;
+  esac
+  case "$CLONE_NAME" in
+    ''|-*|*[!A-Za-z0-9_-]*)
+      clone_refuse "'$CLONE_NAME' cannot be cloned: a cloned container's name may hold only letters, digits, '_' and '-'." ;;
+  esac
+  if is_vault_name "$CLONE_NAME"; then
+    clone_refuse "'$CLONE_NAME' is the state vault, which is never synced and never cloned."
+  fi
+  if [ -n "$CONTAINER_NAME" ] && [ "$CONTAINER_NAME" != "$CLONE_NAME" ]; then
+    clone_refuse "A clone keeps its source's name ('$CLONE_NAME'): vera sync pairs containers by name. Leave the name out, or give '$CLONE_NAME'."
+  fi
+  CONTAINER_NAME="$CLONE_NAME"
+  if [ "$CLONE_DIR" = push ] && [ "$USE_STDIN" = true ]; then
+    clone_refuse "--stdin does not apply to a push: nothing is mounted here or there."
+  fi
+
+  CLONE_CANON=$(canonical_ssh_url "$CLONE_HOST")
+  [ -n "$CLONE_CANON" ] || clone_refuse "ssh cannot resolve '$CLONE_HOST' (ssh -G found no host name or user)."
+
+  info_msg "Checking '$CLONE_NAME' on this machine and on $CLONE_HOST..."
+  LOCAL_FACTS=$(sh -c "$(clone_probe_sh "$CLONE_NAME" "")")
+  REMOTE_FACTS=$(clone_remote_sh "$CLONE_HOST" "$(clone_probe_sh "$CLONE_NAME" "$VERA_REMOTE_VERA")") ||
+    clone_refuse "Could not reach $CLONE_HOST over ssh (key authentication, BatchMode). Nothing was copied."
+
+  [ "$(clone_fact "$REMOTE_FACTS" os)" = Darwin ] ||
+    clone_refuse "$CLONE_HOST is not macOS ($(clone_fact "$REMOTE_FACTS" os)); clone works only between macOS vera nodes."
+  _pv=$(clone_fact "$REMOTE_FACTS" version)
+  if ! version_at_least "$_pv" "$CLONE_MIN_VERSION"; then
+    clone_refuse "vera on $CLONE_HOST ('$VERA_REMOTE_VERA') is '${_pv:-not found}'; clone needs $CLONE_MIN_VERSION or later there, because an older vera mount would not reset the copied pair state and an older vera sync would not refuse before that. Upgrade vera on $CLONE_HOST, then run this again."
+  fi
+
+  if [ "$CLONE_DIR" = pull ]; then
+    SRC_FACTS="$REMOTE_FACTS"; DST_FACTS="$LOCAL_FACTS"
+    SRC_WHERE="on $CLONE_HOST"; DST_WHERE="on this machine"
+    UNMOUNT_HINT="vera unmount (on $CLONE_HOST)"
+  else
+    SRC_FACTS="$LOCAL_FACTS"; DST_FACTS="$REMOTE_FACTS"
+    SRC_WHERE="on this machine"; DST_WHERE="on $CLONE_HOST"
+    UNMOUNT_HINT="vera unmount"
+  fi
+
+  # Source: present and unmounted.
+  SRC_FILE=$(clone_fact "$SRC_FACTS" file)
+  SRC_SIZE=$(clone_fact "$SRC_FACTS" size)
+  [ -n "$SRC_FILE" ] || clone_refuse "No container named '$CLONE_NAME' in ~/volume $SRC_WHERE."
+  if [ "$(clone_fact "$SRC_FACTS" mounted)" = yes ]; then
+    clone_refuse "'$CLONE_NAME' is mounted $SRC_WHERE; a block copy of a mounted container is not consistent. Dismount it first: $UNMOUNT_HINT"
+  fi
+
+  # Destination: nothing of that name, enough space.
+  _df=$(clone_fact "$DST_FACTS" file)
+  [ -z "$_df" ] || clone_refuse "A container named '$CLONE_NAME' already exists $DST_WHERE: ~/volume/$_df."
+  [ "$(clone_fact "$DST_FACTS" mountdir)" != nonempty ] ||
+    clone_refuse "~/mount/$CLONE_NAME $DST_WHERE exists and is not empty."
+  if [ "$CLONE_DIR" = pull ]; then
+    case "$(home_link_state "$BASE_DIR" "$CLONE_NAME")" in
+      free) ;;
+      ours) clone_refuse "'$BASE_DIR/$CLONE_NAME' is a leftover link from a container no longer here. Remove it with: vera clean" ;;
+      foreign-link) clone_refuse "'$BASE_DIR/$CLONE_NAME' is a link to '$(readlink "$BASE_DIR/$CLONE_NAME")'; the clone's link needs that name." ;;
+      *) clone_refuse "'$BASE_DIR/$CLONE_NAME' already exists; the clone's link needs that name. Move it aside first." ;;
+    esac
+  else
+    case "$(clone_fact "$DST_FACTS" link)" in
+      free) ;;
+      link:*) clone_refuse "~/$CLONE_NAME on $CLONE_HOST is a link to '$(clone_fact "$DST_FACTS" link | sed 's/^link://')'; the clone's link needs that name there." ;;
+      *) clone_refuse "~/$CLONE_NAME already exists on $CLONE_HOST; the clone's link needs that name there. Move it aside first." ;;
+    esac
+  fi
+  _free=$(clone_fact "$DST_FACTS" free)
+  if [ "${_free:-0}" -lt "${SRC_SIZE:-0}" ]; then
+    clone_refuse "Not enough free space for '$CLONE_NAME' ($(fmt_mb "$SRC_SIZE")) in ~/volume $DST_WHERE: $(fmt_mb "${_free:-0}") free. Nothing was copied."
+  fi
+
+  PART=".$CLONE_NAME.vera-partial"
+  MARKER_NAME=".$CLONE_NAME$CLONE_MARKER_SUFFIX"
+  MOUNT_POINT="$MOUNT_PATH/$CLONE_NAME"
+  TOP_DIR="$MOUNT_POINT/$CLONE_NAME"
+  echo "Clone:           $CLONE_DIR '$CLONE_NAME' ($(fmt_mb "$SRC_SIZE"))"
+  echo "Peer:            $CLONE_HOST ($CLONE_CANON, vera $(clone_fact "$REMOTE_FACTS" version))"
+  echo "Plan:"
+  if [ "$CLONE_DIR" = pull ]; then
+    echo "  copy     $CLONE_HOST:~/volume/$SRC_FILE -> $VOLUME_PATH/$PART (rsync over ssh, resumable)"
+    echo "  verify   sha256 of the whole file on both ends"
+    echo "  place    $VOLUME_PATH/$SRC_FILE (with the clone marker $VOLUME_PATH/$MARKER_NAME)"
+    echo "  mount    $MOUNT_POINT (needs the source's password and sudo)"
+    echo "  reset    empty $MOUNT_POINT/.unison: the source's pairs do not carry over"
+    echo "  link     $BASE_DIR/$CLONE_NAME -> $TOP_DIR"
+    echo "  leave the container mounted"
+  else
+    echo "  copy     $VOLUME_PATH/$SRC_FILE -> $CLONE_HOST:~/volume/$PART (rsync over ssh, resumable)"
+    echo "  verify   sha256 of the whole file on both ends"
+    echo "  place    $CLONE_HOST:~/volume/$SRC_FILE, with the clone marker ~/volume/$MARKER_NAME"
+    echo "  then on $CLONE_HOST: vera mount (resets the copied pair state), then from here: vera sync -r $CLONE_HOST"
+  fi
+  echo "Note:            the copy shares the source's master key and password, so one captured key unlocks both; vera create --from makes a new key."
+
+  if [ "${DEBUG_LEVEL:-0}" -eq 2 ]; then
+    echo "Dry run: nothing was changed."
+    exit 0
+  fi
+
+  # Failure path: remove the temp copy at the destination, never touch the
+  # source. A pull whose file is already placed keeps it (and its marker).
+  CLONE_TMP_LOCAL=""
+  CLONE_TMP_REMOTE=false
+  clone_fail() {
+    trap - INT TERM HUP
+    [ -n "${1:-}" ] && error_msg "$1"
+    if [ -n "$CLONE_TMP_LOCAL" ] && [ -e "$CLONE_TMP_LOCAL" ]; then
+      rm -f "$CLONE_TMP_LOCAL"
+    fi
+    if [ "$CLONE_TMP_REMOTE" = true ]; then
+      if ! clone_remote_sh "$CLONE_HOST" "rm -f \"\$HOME/volume\"/$(shell_quote "$PART")" >/dev/null 2>&1; then
+        error_msg "Could not remove the partial copy on $CLONE_HOST; remove ~/volume/$PART there."
+      fi
+    fi
+    error_msg "The source was not changed."
+    exit 1
+  }
+  trap 'echo; clone_fail "Interrupted."' INT TERM HUP
+
+  if [ "$CLONE_DIR" = push ]; then
+    clone_remote_sh "$CLONE_HOST" 'mkdir -p "$HOME/volume"' || clone_fail "Could not create ~/volume on $CLONE_HOST."
+    CLONE_TMP_REMOTE=true
+    info_msg "Copying '$SRC_FILE' to $CLONE_HOST..."
+    clone_rsync "$VOLUME_PATH/$SRC_FILE" "$CLONE_HOST:volume/$PART" || clone_fail "The copy to $CLONE_HOST did not finish."
+    info_msg "Verifying the copy (sha256 on both ends)..."
+    _a=$(clone_sha256_local "$VOLUME_PATH/$SRC_FILE")
+    _b=$(clone_sha256_remote "$CLONE_HOST" "$PART")
+    if [ -z "$_a" ] || [ "$_a" != "$_b" ]; then
+      clone_fail "The copy on $CLONE_HOST does not match the source (sha256 '$_a' here, '$_b' there)."
+    fi
+    _place="v=\"\$HOME/volume\"; : > \"\$v\"/$(shell_quote "$MARKER_NAME") && mv \"\$v\"/$(shell_quote "$PART") \"\$v\"/$(shell_quote "$SRC_FILE")"
+    clone_remote_sh "$CLONE_HOST" "$_place" || clone_fail "Could not put the copy in place on $CLONE_HOST."
+    CLONE_TMP_REMOTE=false
+    trap - INT TERM HUP
+    info_msg "Copied '$CLONE_NAME' to $CLONE_HOST:~/volume/$SRC_FILE, marked as a clone."
+    info_msg "Next: run 'vera mount' on $CLONE_HOST (it resets the copied pair state), then from here: vera sync -r $CLONE_HOST"
+    info_msg "The copy shares this container's master key and password."
+    exit 0
+  fi
+
+  # Pull.
+  if [ ! -d "$VOLUME_PATH" ]; then
+    run_cmd_with_optional_sudo false mkdir -p "$VOLUME_PATH" || clone_fail "Could not create '$VOLUME_PATH'."
+  fi
+  CLONE_TMP_LOCAL="$VOLUME_PATH/$PART"
+  info_msg "Copying '$SRC_FILE' from $CLONE_HOST..."
+  clone_rsync "$CLONE_HOST:volume/$SRC_FILE" "$CLONE_TMP_LOCAL" || clone_fail "The copy from $CLONE_HOST did not finish."
+  info_msg "Verifying the copy (sha256 on both ends)..."
+  _a=$(clone_sha256_remote "$CLONE_HOST" "$SRC_FILE")
+  _b=$(clone_sha256_local "$CLONE_TMP_LOCAL")
+  if [ -z "$_a" ] || [ "$_a" != "$_b" ]; then
+    clone_fail "The copy does not match the source on $CLONE_HOST (sha256 '$_a' there, '$_b' here)."
+  fi
+  CONTAINER_PATH="$VOLUME_PATH/$SRC_FILE"
+  : > "$VOLUME_PATH/$MARKER_NAME" || clone_fail "Could not write the clone marker '$VOLUME_PATH/$MARKER_NAME'."
+  mv "$CLONE_TMP_LOCAL" "$CONTAINER_PATH" || clone_fail "Could not put the copy in place at '$CONTAINER_PATH'."
+  CLONE_TMP_LOCAL=""
+  trap - INT TERM HUP
+
+  # From here the verified file stays, marked: whatever fails, the next
+  # vera mount resets the pair state.
+  clone_unfinished() {
+    error_msg "$1"
+    error_msg "The verified copy is at '$CONTAINER_PATH', marked as a clone: run 'vera mount' to mount it, reset its pair state and link it."
+    exit 1
+  }
+  _stdin=()
+  _pw=""
+  if [ "$USE_STDIN" = true ] || [ -n "${VERA_PASSWORD:-}" ]; then
+    _pw="$(read_noninteractive_password "$USE_STDIN")"
+    _stdin=(--stdin --non-interactive)
+  fi
+  [ -d "$MOUNT_PATH" ] || run_cmd_with_optional_sudo false mkdir -p "$MOUNT_PATH"
+  run_cmd_with_optional_sudo false mkdir -p "$MOUNT_POINT"
+  info_msg "Mounting '$CLONE_NAME' at '$MOUNT_POINT' (the source's password)..."
+  if [ -n "$_pw" ]; then
+    printf '%s\n' "$_pw" | run_cmd_with_optional_sudo true \
+      veracrypt --text ${_stdin+"${_stdin[@]}"} --mount "$CONTAINER_PATH" "$MOUNT_POINT" --pim=0 --keyfiles=
+  else
+    run_cmd_with_optional_sudo true \
+      veracrypt --text --mount "$CONTAINER_PATH" "$MOUNT_POINT" --pim=0 --keyfiles=
+  fi || clone_unfinished "veracrypt could not mount '$CONTAINER_PATH'."
+  [ -d "$TOP_DIR" ] || clone_unfinished "'$TOP_DIR' is missing: the source is not a container vera created."
+  clone_marker_reset "$VOLUME_PATH" "$CLONE_NAME" "$MOUNT_POINT" ||
+    clone_unfinished "Could not empty '$MOUNT_POINT/.unison'."
+  [ "$(home_link_state "$BASE_DIR" "$CLONE_NAME")" = free ] ||
+    clone_unfinished "'$BASE_DIR/$CLONE_NAME' appeared during the copy; the clone is mounted but not linked."
+  info_msg "Creating symbolic link: $BASE_DIR/$CLONE_NAME -> $TOP_DIR"
+  run_cmd_with_optional_sudo false ln -s "$TOP_DIR" "$BASE_DIR/$CLONE_NAME" ||
+    clone_unfinished "Could not create the link '$BASE_DIR/$CLONE_NAME'."
+  info_msg "Cloned '$CLONE_NAME' from $CLONE_HOST: mounted at '$MOUNT_POINT', linked at '$BASE_DIR/$CLONE_NAME'."
+  info_msg "Its pair state was reset: the first vera sync with $CLONE_HOST starts fresh."
+  info_msg "The copy shares the source's master key and password; vera create --from makes a new key."
+  exit 0
+elif [ "$ON_GIVEN" = true ]; then
+  [ "$FROM_GIVEN" = true ] && refuse_not_yet "--from <path> --on <target>"
+  clone_refuse "--on <host>: needs --clone <name>."
+fi
 
 if [ "$FROM_GIVEN" = true ]; then
   # host:name, unless a local path of that spelling exists.
@@ -349,6 +753,43 @@ if [ -z "$SIZE" ] || [ -z "$CONTAINER_NAME" ]; then
   exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# Plain create prechecks: the container ends linked at ~/<name> (or is linked
+# there by the next vera mount, with --unmount), so that name must be free
+# before anything is created (docs/spec.md "The home link"). The vault keeps
+# its own end state and is not checked here.
+# ---------------------------------------------------------------------------
+if [ "$FROM_GIVEN" = false ] && [ "$VAULT_MODE" = false ]; then
+  # vera mount names a container's mount point, root and link after the file
+  # name cut at its last dot, so a dotted name here would never be linked.
+  case "$CONTAINER_NAME" in
+    ''|/|-*|*/*|*[[:space:]]*|*.*)
+      error_msg "'$CONTAINER_NAME' cannot be a container name: it must not be empty, start with '-', or contain '/', '.' or whitespace."
+      exit 1 ;;
+  esac
+  for _f in "$VOLUME_PATH"/*; do
+    [ -e "$_f" ] || continue
+    _b=$(basename "$_f")
+    if [ "${_b%.*}" = "$CONTAINER_NAME" ]; then
+      error_msg "A container named '$CONTAINER_NAME' already exists: '$_f'. Nothing was created."
+      exit 1
+    fi
+  done
+  LINK_PATH="$BASE_DIR/$CONTAINER_NAME"
+  case "$(home_link_state "$BASE_DIR" "$CONTAINER_NAME")" in
+    free) ;;
+    ours)
+      error_msg "'$LINK_PATH' is a link left by a container named '$CONTAINER_NAME' that is no longer here; the new container's link needs that name. Nothing was created. Remove the leftover with: vera clean"
+      exit 1 ;;
+    foreign-link)
+      error_msg "'$LINK_PATH' is a link to '$(readlink "$LINK_PATH")'; the new container's link needs that name. Nothing was created. Move it aside or give another container name."
+      exit 1 ;;
+    *)
+      error_msg "'$LINK_PATH' already exists and is not a link; the new container's link needs that name. Nothing was created. Move it aside or give another container name."
+      exit 1 ;;
+  esac
+fi
+
 # resolve a non-interactive password source (--stdin or $VERA_PASSWORD).
 # When active, the same password is reused for the create and the brief init
 # mount, forwarded via veracrypt's --stdin. When inactive, VERA_PW is empty and
@@ -422,12 +863,12 @@ vc_mount() {
 }
 
 # ---------------------------------------------------------------------------
-# --from failure path: dismount, leave the container file, name the
-# remedy. The source tree is never touched before verification, and a
-# --replace rename that cannot be completed is undone before this runs.
+# Failure path of every create: dismount, leave the container file, name the
+# remedy. With --from, the source tree is never touched before verification,
+# and a --replace rename that cannot be completed is undone before this runs.
 # ---------------------------------------------------------------------------
 FROM_MOUNTED=false
-from_fail() {
+create_fail() {
   trap - INT TERM HUP
   [ -n "${1:-}" ] && error_msg "$1"
   if [ "$FROM_MOUNTED" = true ]; then
@@ -439,26 +880,27 @@ from_fail() {
   if [ -e "$CONTAINER_PATH" ]; then
     error_msg "The new container was left at '$CONTAINER_PATH', not linked. Remove it with: vera delete $CONTAINER_NAME"
   fi
-  error_msg "The source tree '$FROM_SRC' was not changed."
+  if [ "$FROM_GIVEN" = true ]; then
+    error_msg "The source tree '$FROM_SRC' was not changed."
+  fi
   exit 1
 }
+from_fail() { create_fail "$@"; }
 
-if [ "$FROM_GIVEN" = true ]; then
-  trap 'echo; from_fail "Interrupted."' INT TERM HUP
-fi
+trap 'echo; create_fail "Interrupted."' INT TERM HUP
 
 # 3. Create Veracrypt container and mount it at mount point
 info_msg "Creating VeraCrypt container '$CONTAINER_NAME' (size: $SIZE)"
-if ! vc_create && [ "$FROM_GIVEN" = true ]; then
-  from_fail "veracrypt could not create '$CONTAINER_PATH'."
+if ! vc_create; then
+  create_fail "veracrypt could not create '$CONTAINER_PATH'."
 fi
 
 info_msg "Mounting container at '$MOUNT_POINT'..."
 run_cmd_with_optional_sudo false mkdir -p "$MOUNT_POINT"
 if vc_mount; then
   FROM_MOUNTED=true
-elif [ "$FROM_GIVEN" = true ]; then
-  from_fail "veracrypt could not mount '$CONTAINER_PATH' at '$MOUNT_POINT'."
+else
+  create_fail "veracrypt could not mount '$CONTAINER_PATH' at '$MOUNT_POINT'."
 fi
 
 # 4. Create a top-level dir inside the container
@@ -514,17 +956,38 @@ if [ "$FROM_GIVEN" = true ]; then
     run_cmd_with_optional_sudo false mv "$LINK_PATH" "$ASIDE_PATH" ||
       from_fail "Could not rename '$LINK_PATH'."
   fi
-  info_msg "Creating symbolic link: $LINK_PATH -> $TOP_DIR"
-  if ! run_cmd_with_optional_sudo false ln -s "$TOP_DIR" "$LINK_PATH"; then
-    if [ "$REPLACE" = true ]; then
-      mv "$ASIDE_PATH" "$LINK_PATH" || {
-        error_msg "Could not rename '$ASIDE_PATH' back to '$LINK_PATH'; the tree is at '$ASIDE_PATH'."
-      }
-    fi
-    from_fail "Could not create the link '$LINK_PATH'."
-  fi
-  trap - INT TERM HUP
+fi
 
+# 5. End state. The vault, and a plain create given --unmount, end dismounted;
+# every other create ends mounted and linked at ~/<name>.
+if [ "$VAULT_MODE" = true ] || [ "$UNMOUNT_AT_END" = true ]; then
+  trap - INT TERM HUP
+  info_msg "Unmounting container..."
+  # The container is complete by now: a failed dismount leaves it valid but
+  # still mounted, so say that and exit non-zero rather than claim success.
+  if ! run_cmd_with_optional_sudo true veracrypt --text --dismount "$MOUNT_POINT"; then
+    error_msg "Container '$CONTAINER_NAME' was created at '$CONTAINER_PATH', but the dismount failed: it is still mounted at '$MOUNT_POINT'. The container file is fine; dismount it with: vera unmount"
+    exit 1
+  fi
+  info_msg "Container '$CONTAINER_NAME' created and unmounted successfully."
+  exit 0
+fi
+
+if [ "${DEBUG_LEVEL:-0}" -lt 2 ] && [ ! -d "$TOP_DIR" ]; then
+  create_fail "'$TOP_DIR' was not created."
+fi
+info_msg "Creating symbolic link: $LINK_PATH -> $TOP_DIR"
+if ! run_cmd_with_optional_sudo false ln -s "$TOP_DIR" "$LINK_PATH"; then
+  if [ "$REPLACE" = true ]; then
+    mv "$ASIDE_PATH" "$LINK_PATH" || {
+      error_msg "Could not rename '$ASIDE_PATH' back to '$LINK_PATH'; the tree is at '$ASIDE_PATH'."
+    }
+  fi
+  create_fail "Could not create the link '$LINK_PATH'."
+fi
+trap - INT TERM HUP
+
+if [ "$FROM_GIVEN" = true ]; then
   info_msg "Container '$CONTAINER_NAME' created from '$FROM_SRC': mounted at '$MOUNT_POINT', linked at '$LINK_PATH'."
   if [ "$REPLACE" = true ]; then
     info_msg "The original tree is at '$ASIDE_PATH'; remove it yourself once you are satisfied."
@@ -533,8 +996,5 @@ if [ "$FROM_GIVEN" = true ]; then
   exit 0
 fi
 
-# 5. Unmount
-info_msg "Unmounting container..."
-run_cmd_with_optional_sudo true veracrypt --text --dismount "$MOUNT_POINT"
-
-info_msg "Container '$CONTAINER_NAME' created and unmounted successfully."
+info_msg "Container '$CONTAINER_NAME' created: mounted at '$MOUNT_POINT', linked at '$LINK_PATH'."
+info_msg "To copy the container file elsewhere, dismount it first with: vera unmount"

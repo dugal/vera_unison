@@ -53,9 +53,12 @@ case "$*" in
   *"--list"*) [ -n "${MOCK_LIST:-}" ] && printf '%s\n' "$MOCK_LIST"; exit 0 ;;
 esac
 echo "veracrypt $*" >> "$MOCK_LOG"
-prev=""
+prev=""; mp_next=0
 for a in "$@"; do
   [ "$prev" = "--create" ] && : > "$a"
+  # --mount <file> <mountpoint>: a vera container holds a dir named after it.
+  if [ "$mp_next" = 1 ]; then n=$(basename "$prev"); mkdir -p "$a/${n%.*}"; mp_next=0; fi
+  [ "$prev" = "--mount" ] && mp_next=1
   prev="$a"
 done
 exit 0

@@ -45,7 +45,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.3.0"
+VERSION="v3.4.0"
 
 # Defaults
 VOLUME_DIR="volume"
@@ -144,6 +144,42 @@ for container_file in "$VOLUME_PATH"/*; do
   fi
 done
 
+# Link <base>/<name> to the container's internal dir, by the one home-link
+# rule shared with create and clone (docs/spec.md "The home link"). Never
+# runs `ln` over an existing entry: BSD ln treats an existing directory as
+# the destination and nests the link inside it, leaving <base>/<name> a
+# plaintext directory. Never repoints a link it did not write. A container
+# left unlinked stays mounted; its name is added to UNLINKED and the run
+# exits 1 at the end.
+UNLINKED=()
+link_home() {  # <name> <symlink_path> <internal_dir>
+  local name="$1" link="$2" want="$3" state target
+  state=$(home_link_state "$BASE_DIR" "$name")
+  if [ "$state" = foreign-link ] && [ "$(readlink "$link")" = "$want" ]; then
+    # Our own link under a non-default -m mount directory.
+    state=ours
+  fi
+  case "$state" in
+    free)
+      info_msg "Creating symbolic link: $link -> $want"
+      run_cmd_with_optional_sudo false ln -s "$want" "$link"
+      ;;
+    ours)
+      info_msg "Symbolic link '$link' already exists."
+      ;;
+    foreign-link)
+      target=$(readlink "$link")
+      warn_msg "'$link' is a link to '$target', not to '$want'. Left untouched: '$name' is mounted but not linked. Remove or repoint '$link' and run vera mount again."
+      UNLINKED+=("$name")
+      ;;
+    *)
+      if [ -d "$link" ]; then target="a real directory"; else target="a real file"; fi
+      warn_msg "'$link' is $target, not a link: '$name' is mounted but not linked. Move '$link' aside and run vera mount again."
+      UNLINKED+=("$name")
+      ;;
+  esac
+}
+
 # Iterate over containers
 for container_file in ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"}; do
   if [ ! -f "$container_file" ]; then
@@ -158,6 +194,9 @@ for container_file in ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"}; do
   # Check if container is already mounted
   if veracrypt --text --list 2>/dev/null | grep -q "$mount_point"; then
     info_msg "Container '$container_name' already mounted at '$mount_point'. Skipping."
+    # Still apply the link rule, so "move it aside and run vera mount
+    # again" links a container a previous run left unlinked.
+    [ -d "$internal_dir" ] && link_home "${container_name%.*}" "$symlink_path" "$internal_dir"
     continue
   fi
 
@@ -178,14 +217,21 @@ for container_file in ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"}; do
         veracrypt --text --mount "$container_file" "$mount_point" --pim=0 --keyfiles=
     fi
 
+    # A clone's first mount: empty the pair state it was copied with, then
+    # drop its marker, before the link step. Only once the internal dir is
+    # there -- a failed mount leaves the plaintext mount dir, which must not
+    # be touched, and the marker, so a later mount retries.
+    if [ -d "$internal_dir" ] && [ -f "$(clone_marker_path "$VOLUME_PATH" "${container_name%.*}")" ]; then
+      if clone_marker_reset "$VOLUME_PATH" "${container_name%.*}" "$mount_point"; then
+        info_msg "'${container_name%.*}' is a clone: the pair state it was copied with was removed, so its first sync starts fresh."
+      else
+        warn_msg "Could not reset the copied pair state of clone '${container_name%.*}'; vera sync refuses it until a later vera mount resets it."
+      fi
+    fi
+
     # Create symlink if internal dir exists
     if [ -d "$internal_dir" ]; then
-      if [ ! -L "$symlink_path" ]; then
-        info_msg "Creating symbolic link: $symlink_path -> $internal_dir"
-        run_cmd_with_optional_sudo false ln -s "$internal_dir" "$symlink_path"
-      else
-        info_msg "Symbolic link '$symlink_path' already exists."
-      fi
+      link_home "${container_name%.*}" "$symlink_path" "$internal_dir"
       # The unison state directory, a SIBLING of the internal dir
       # (inside the container, above the replica root), mirroring what
       # create_veracrypt.sh does for a new container. Creating it does not
@@ -199,10 +245,19 @@ for container_file in ${CONTAINER_FILES+"${CONTAINER_FILES[@]}"}; do
         run_cmd_with_optional_sudo false mkdir -p "$state_dir"
       fi
     else
-      warn_msg "No directory '$internal_dir' inside container. Skipping symlink."
+      if [ "${DEBUG_LEVEL:-0}" -eq 2 ]; then
+        info_msg "Dry run: '$internal_dir' would be linked after a real mount."
+      else
+        warn_msg "No directory '$internal_dir' inside container: '${container_name%.*}' is mounted but not linked."
+        UNLINKED+=("${container_name%.*}")
+      fi
     fi
   else
     info_msg "Skipping '$container_name'."
   fi
 done
 
+if [ ${#UNLINKED[@]} -gt 0 ]; then
+  error_msg "Mounted but not linked: ${UNLINKED[*]}"
+  exit 1
+fi

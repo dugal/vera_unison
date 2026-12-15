@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [v3.4.0] - 2026-12-15
+
+### Added
+- `vera create --clone <host>:<name>` copies container `<name>` from another Mac running vera, over ssh, to this machine, block for block. The copy goes over `rsync --partial` (up to three attempts) to a hidden temp name, is compared by sha256 on both machines, and is renamed into place only on a match. vera then mounts it (the source's password and sudo), empties the `.unison` pair state it was copied with, and links `~/<name>`, so the first sync with the source starts fresh. The copy keeps the source's name and shares its master key and password; the plan and the closing message say so.
+- `vera create --clone <name> --on <host>:` copies a local container to `~/volume` on `<host>` and stops there. It writes the clone marker `~/volume/.<name>.vera-clone` beside the copy before putting the copy in place; the next step is `vera mount` on `<host>`, then `vera sync -r <host>`.
+- Every clone check runs before anything is copied: the source must exist and be dismounted; the destination must not already have the container, a non-empty `~/mount/<name>` or anything at `~/<name>`, and must have enough free space; the other machine must be macOS, reachable with ssh key authentication, and run vera v3.4.0 or later; the name may hold only letters, digits, `_` and `-`, and `vera-state` is never cloned. `-s`, `--from`, `--vault` and `--unmount` do not combine with `--clone`, and `--on <SSD_NAME>` is not supported yet. On a failure or Ctrl-C the temp copy is removed and the source is never changed; a pull whose mount fails keeps the verified copy, marked, for `vera mount` to finish. `--dry-run` runs every check on both machines and prints the plan. `VERA_REMOTE_VERA` names the other machine's vera when a non-interactive ssh session does not find it.
+- `vera create --unmount` dismounts a plain create at the end instead of leaving it mounted and linked, for copying the container file elsewhere; the next `vera mount` links it.
+
+### Changed
+- Plain `vera create -s <size> <name>` now ends like `--from`: mounted at `~/mount/<name>` and linked at `~/<name>`. Before anything is created it refuses a name containing `.`, `/` or whitespace or starting with `-`, an existing container of that name, and anything already at `~/<name>` (a leftover vera link names `vera clean`, another link names its target). The README Quickstart adds `--unmount` before copying the container to an SSD.
+- `vera mount` never runs `ln` over an existing `~/<name>`. A real directory or file there, a link to somewhere else, or a container with no internal directory leaves the container mounted but not linked, with a warning naming what is in the way; the run carries on and then exits 1, listing every container it could not link. A re-run links a container that is already mounted once `~/<name>` is free.
+- `vera mount` resets a clone on its first mount: when the clone marker is present and the container mounted, it empties the container's `.unison` and removes the marker before linking. `vera sync` refuses a marked name on either machine (`refused: clone not reset ...`), `vera delete` removes the marker with its container, and `vera clean` deletes a marker whose container file is gone.
+
+### Fixed
+- `vera create` no longer reports "created and unmounted successfully" when the final dismount failed. It exits 1 and says the container is still mounted at its mount point, that the container file is fine, and to run `vera unmount`. A failed create or mount step also stops the command instead of carrying on to a success message.
+- Every `vera sync` refusal that fails the run now goes through one path that records the per-repository summary line and the failure together, with a regression test per refusal, so a refused name cannot drop out of the summary. The reported missing line did not reproduce on any released version.
+
 ## [v3.3.0] - 2026-12-14
 
 ### Added

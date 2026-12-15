@@ -3,7 +3,8 @@
 #
 # create_veracrypt.sh calls veracrypt with `--text --create <path> --size ...`.
 # Touch the path so the downstream "container file exists" assertion passes.
-# --mount and --dismount are no-ops.
+# --mount and --dismount are no-ops that succeed, unless MOCK_VC_MOUNT_FAIL=1
+# or MOCK_VC_DISMOUNT_FAIL=1 makes them fail the way veracrypt does.
 
 mode=""
 for arg in "$@"; do
@@ -27,9 +28,17 @@ case "$mode" in
     ;;
   --mount)
     echo "[MOCK] veracrypt --mount $*"
+    if [ "${MOCK_VC_MOUNT_FAIL:-0}" = 1 ]; then
+      echo "Error: Operation failed due to one or more of the following:" >&2
+      exit 1
+    fi
     ;;
   --dismount)
     echo "[MOCK] veracrypt --dismount $*"
+    if [ "${MOCK_VC_DISMOUNT_FAIL:-0}" = 1 ]; then
+      echo "Error: No such volume is mounted." >&2
+      exit 1
+    fi
     ;;
   *)
     echo "[MOCK] veracrypt unhandled: $*" >&2

@@ -74,7 +74,7 @@ source_library() {
 # Source libraries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.3.0"
+VERSION="v3.4.0"
 
 usage() {
   cat <<EOF
@@ -270,11 +270,21 @@ MOCK
   local rc=$?
   fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera create exited $rc (want 0)"
   fcheck "$([ -f "$CONTAINER_FILE" ] && echo 0 || echo 1)" "container file present at \$HOME/volume/smoke"
+  # A plain create ends mounted and linked at ~/<name>.
+  fcheck "$(veracrypt --text --list 2>/dev/null | grep -q "$FHOME/mount/smoke" && echo 0 || echo 1)" \
+         "create left the container mounted at \$HOME/mount/smoke"
+  fcheck "$([ -L "$SYMLINK" ] && [ "$(readlink "$SYMLINK")" = "$INTERNAL" ] && echo 0 || echo 1)" \
+         "create linked \$HOME/smoke to the container's root"
   if [ "$fails" -ne 0 ]; then echo; echo "vera selftest --full: create stage failed; aborting."; return 1; fi
   echo
 
-  # --- Stage 2: mount (localhost) ------------------------------------------
-  echo "== Stage 2: vera mount --stdin (localhost) =="
+  # --- Stage 2: unmount, then mount (localhost) ----------------------------
+  # Dismount what create left mounted, so vera mount meets an unmounted
+  # container and the link create made.
+  echo "== Stage 2: vera unmount, then vera mount --stdin (localhost) =="
+  HOME="$FHOME" PATH="$FPATH" "$VERA" unmount
+  rc=$?
+  fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera unmount after create exited $rc (want 0)"
   printf '%s\n' "$FPW" | HOME="$FHOME" PATH="$FPATH" "$VERA" mount --stdin
   rc=$?
   fcheck "$([ "$rc" -eq 0 ] && echo 0 || echo 1)" "vera mount exited $rc (want 0)"

@@ -1026,6 +1026,89 @@ symlink_into_mount() {
   return 1
 }
 
+# Classify the home link <base>/<name> for container <name>, printing exactly
+# one state (docs/spec.md "The home link"):
+#   free          no entry at all (a dangling link is not free)
+#   ours          a symlink whose literal readlink target is
+#                 <base>/mount/<name>/<name>, the form vera create and vera
+#                 mount write. Compared as a string, never after realpath, so
+#                 callers pass the same <base> they write links under.
+#   foreign-link  a symlink with any other target, dangling or not
+#   occupied      a directory, regular file or any other entry
+# Read-only. Always returns 0; the state is the output. Args: base name
+home_link_state() {
+  local base="$1" name="$2" path target
+  path="$base/$name"
+  if [ -L "$path" ]; then
+    target=$(readlink "$path")
+    if [ "$target" = "$base/mount/$name/$name" ]; then
+      echo ours
+    else
+      echo foreign-link
+    fi
+  elif [ -e "$path" ]; then
+    echo occupied
+  else
+    echo free
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# Clone marker (docs/spec.md "The home link", "Clone marker placement").
+#
+# A block copy of a container carries the source's <mount>/<name>/.unison,
+# whose archives belong to the source's pairs. The copy is marked by the
+# plaintext dotfile <volume>/.<name>.vera-clone until its first mount, which
+# empties .unison and removes the marker; vera sync refuses a marked name.
+# A dotfile because vera mount takes every non-dot file in <volume> as a
+# container and cuts its name at the last dot.
+# ---------------------------------------------------------------------------
+CLONE_MARKER_SUFFIX=".vera-clone"
+
+# Path of the marker for <name> under <volume_path>.
+clone_marker_path() {
+  printf '%s/.%s%s\n' "$1" "$2" "$CLONE_MARKER_SUFFIX"
+}
+
+# POSIX sh fragment listing the marked names under directory $d, one per
+# line. Shared by the local and remote listings so both read markers the
+# same way.
+clone_marker_list_sh() {
+  printf '%s\n' 'for f in "$d"/.*'"$CLONE_MARKER_SUFFIX"'; do [ -f "$f" ] || continue; b=${f##*/}; b=${b#.}; printf "%s\n" "${b%'"$CLONE_MARKER_SUFFIX"'}"; done'
+}
+
+# Marked names under <volume_path> on this machine, one per line.
+clone_marker_names() {
+  d="$1" sh -c "$(clone_marker_list_sh)"
+}
+
+# Marked names under $HOME/volume on <host>, one per line. Exit status is
+# ssh's: non-zero when the peer could not be asked.
+remote_clone_marker_names() {
+  local script
+  script="d=\"\$HOME/volume\"; $(clone_marker_list_sh)"
+  ssh -o BatchMode=yes "$1" "sh -c $(shell_quote "$script")"
+}
+
+# Reset a cloned container's pair state on its first mount: empty
+# <mount_point>/.unison (creating it if absent), then remove the marker.
+# The marker goes only after the reset succeeds, so a failed reset is
+# retried at the next mount. Args: volume_path name mount_point
+clone_marker_reset() {
+  local marker state
+  marker=$(clone_marker_path "$1" "$2")
+  state="$3/.unison"
+  [ -f "$marker" ] || return 0
+  if [ -d "$state" ]; then
+    find "$state" -mindepth 1 -maxdepth 1 -exec rm -rf {} + || return 1
+  else
+    mkdir -p "$state" || return 1
+  fi
+  [ -z "$(ls -A "$state" 2>/dev/null)" ] || return 1
+  rm -f "$marker"
+}
+
 # The two-layer quoted expression every remote channel uses for a container's
 # state dir.
 #

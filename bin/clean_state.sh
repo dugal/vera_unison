@@ -164,7 +164,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.3.0"
+VERSION="v3.4.0"
 
 # An archive not written for this many days is marked as not synced lately.
 STALE_DAYS=90
@@ -269,6 +269,21 @@ if [ -d "$LEGACY_RECORDS" ] && [ ! -L "$LEGACY_RECORDS" ]; then
   n_files=$(find "$LEGACY_RECORDS" -type f 2>/dev/null | wc -l | tr -d ' ')
   add_dead dir "$LEGACY_RECORDS" "pre-v3.0.0 sync records: vera no longer reads them; they name containers and peers in plaintext ($n_files file(s))"
 fi
+
+# A clone marker whose container file is gone: no mount will ever act on it.
+CLONE_VOL="$HOME/volume"
+while IFS= read -r _cn; do
+  [ -n "$_cn" ] || continue
+  _have=false
+  for _cf in "$CLONE_VOL/$_cn" "$CLONE_VOL/$_cn".*; do
+    [ -f "$_cf" ] || continue
+    _e="${_cf#"$CLONE_VOL/$_cn"}"; _e="${_e#.}"
+    case "$_e" in *.*) continue ;; esac
+    _have=true; break
+  done
+  [ "$_have" = true ] && continue
+  add_dead file "$(clone_marker_path "$CLONE_VOL" "$_cn")" "clone marker for '$_cn', whose container file is gone"
+done < <(clone_marker_names "$CLONE_VOL")
 
 other_root() {  # <rh> <rp> <h1> <p1> <h2> <p2>
   if [ "$3" = "$1" ] && [ "$4" = "$2" ]; then echo "//$5/$6"; else echo "//$3/$4"; fi

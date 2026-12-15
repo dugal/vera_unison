@@ -1,12 +1,24 @@
 #!/bin/bash
-# Test script for create_veracrypt.sh
+# Test script for create_veracrypt.sh (plain create)
 #
 # COVERS: create.container
 #
 # Runs the script under PATH-injected mocks for `veracrypt` and `sudo` so the
 # test exercises the script's control flow non-interactively (no real container
-# creation, no real privilege escalation). Asserts the container file is
-# present at the expected path after the run.
+# creation, no real privilege escalation). The veracrypt mock's --mount is a
+# no-op, so the mount point stays an ordinary directory and the top-level
+# directory, state directory and ~/<name> link are created for real in a
+# scratch HOME.
+#
+# Covers:
+#   - default end state: mounted (no dismount) and linked at ~/<name>
+#   - --unmount: dismounted, no link (the next vera mount makes it)
+#   - ~/<name> not free (directory, file, foreign link, leftover link):
+#     refused before anything is created, with and without --unmount
+#   - a dotted name, an existing container, --unmount with --from: refused
+#   - a failed dismount: non-zero exit, names the mount point and
+#     vera unmount, never says "successfully"
+#   - a failed mount: non-zero exit, no link, names vera delete
 
 set -u
 
@@ -18,29 +30,126 @@ source ./test_env.sh
 PATH="$PWD/$MOCKS_DIR:$PATH"
 export PATH
 
-# create_veracrypt.sh prefixes volume/mount paths with $HOME. Anchor HOME at
-# a tmpdir so the test does not depend on or pollute the real $HOME.
-TEST_HOME=$(mktemp -d -t vu_test_create.XXXXXX)
-trap 'rm -rf "$TEST_HOME"' EXIT
-HOME="$TEST_HOME"
-export HOME
+# The scratch HOME must be canonical (pwd -P): a HOME under a symlinked
+# /var or /tmp makes the dismount's path string differ from what veracrypt
+# records, and that mismatch is the failure the success message once hid.
+SCRATCH=$(cd "$(mktemp -d -t vu_test_create.XXXXXX)" && pwd -P)
+trap 'rm -rf "$SCRATCH"' EXIT
 
-TEST_CONTAINER="test_container"
-TEST_SIZE="10M"
-VOLUME_SUBDIR="volume"
-MOUNT_SUBDIR="mount"
+CREATE="$PWD/bin/create_veracrypt.sh"
+FAILED=0
+fail() { echo "Test failed: $*"; FAILED=1; }
+pass() { echo "  ok: $*"; }
 
-./bin/create_veracrypt.sh -s "$TEST_SIZE" -v "$VOLUME_SUBDIR" -m "$MOUNT_SUBDIR" "$TEST_CONTAINER"
-EXIT_CODE=$?
+H=""
+LOG=""
+new_home() {
+  H="$SCRATCH/$1"
+  mkdir -p "$H"
+  LOG="$H/out.log"
+}
+run_create() {  # args...; stdout+stderr in $LOG, returns the exit status
+  HOME="$H" "$CREATE" "$@" > "$LOG" 2>&1
+}
+nothing_created() {  # <name>
+  [ ! -e "$H/volume/$1" ] && ! grep -qF -- "--create" "$LOG"
+}
 
-if [ "$EXIT_CODE" -ne 0 ]; then
-  echo "Test failed: Script exited with code $EXIT_CODE"
-  exit 1
+# 1. Default: ends mounted and linked.
+new_home plain
+if run_create -s 10M box \
+   && [ -f "$H/volume/box" ] \
+   && [ -L "$H/box" ] && [ "$(readlink "$H/box")" = "$H/mount/box/box" ] \
+   && [ -d "$H/mount/box/.unison" ] \
+   && ! grep -qF -- "--dismount" "$LOG" \
+   && grep -qF "mounted at '$H/mount/box', linked at '$H/box'" "$LOG"; then
+  pass "plain create: container file, link to the mounted root, no dismount"
+else
+  fail "plain create:"; cat "$LOG"
 fi
 
-if [ ! -f "$TEST_HOME/$VOLUME_SUBDIR/$TEST_CONTAINER" ]; then
-  echo "Test failed: Container file not created at $TEST_HOME/$VOLUME_SUBDIR/$TEST_CONTAINER"
-  exit 1
+# 2. --unmount: ends dismounted, no link; output as before.
+new_home unmount
+if run_create -s 10M box --unmount \
+   && [ -f "$H/volume/box" ] && [ ! -e "$H/box" ] && [ ! -L "$H/box" ] \
+   && grep -qF -- "--dismount $H/mount/box" "$LOG" \
+   && grep -qF "Container 'box' created and unmounted successfully." "$LOG"; then
+  pass "create --unmount: dismounted, not linked, success message unchanged"
+else
+  fail "create --unmount:"; cat "$LOG"
 fi
 
-echo "Test passed: Container created successfully."
+# 3. ~/<name> not free: refused before anything is created.
+for kind in dir file foreign leftover; do
+  for extra in "" --unmount; do
+    new_home "busy_${kind}${extra}"
+    case "$kind" in
+      dir) mkdir "$H/box"; want="is not a link" ;;
+      file) : > "$H/box"; want="is not a link" ;;
+      foreign) ln -s /home/peer/elsewhere "$H/box"; want="is a link to '/home/peer/elsewhere'" ;;
+      leftover) ln -s "$H/mount/box/box" "$H/box"; want="vera clean" ;;
+    esac
+    run_create -s 10M box $extra; rc=$?
+    if [ "$rc" -ne 0 ] && nothing_created box && grep -qF "$want" "$LOG" \
+       && grep -qF "Nothing was created" "$LOG" && [ ! -d "$H/mount/box" ]; then
+      pass "~/box is $kind ${extra:-(default)}: refused, nothing created"
+    else
+      fail "~/box is $kind ${extra:-(default)} (rc=$rc):"; cat "$LOG"
+    fi
+  done
+done
+
+# 4. Other refusals.
+new_home dotted
+run_create -s 10M box.hc; rc=$?
+if [ "$rc" -ne 0 ] && nothing_created box.hc && grep -qF "cannot be a container name" "$LOG"; then
+  pass "dotted name refused"
+else
+  fail "dotted name (rc=$rc):"; cat "$LOG"
+fi
+new_home exists
+mkdir -p "$H/volume" && : > "$H/volume/box"
+run_create -s 10M box; rc=$?
+if [ "$rc" -ne 0 ] && ! grep -qF -- "--create" "$LOG" && grep -qF "already exists" "$LOG" \
+   && [ ! -e "$H/box" ]; then
+  pass "existing container refused"
+else
+  fail "existing container (rc=$rc):"; cat "$LOG"
+fi
+new_home from_unmount
+mkdir -p "$H/src"
+run_create --from "$H/src" --unmount; rc=$?
+if [ "$rc" -ne 0 ] && grep -qF -- "--unmount applies only to a plain create" "$LOG"; then
+  pass "--unmount with --from refused"
+else
+  fail "--unmount with --from (rc=$rc):"; cat "$LOG"
+fi
+
+# 5. A failed dismount is reported, never claimed as success.
+new_home dismount_fail
+MOCK_VC_DISMOUNT_FAIL=1 run_create -s 10M box --unmount; rc=$?
+if [ "$rc" -ne 0 ] && [ -f "$H/volume/box" ] \
+   && ! grep -qF "successfully" "$LOG" \
+   && grep -qF "still mounted at '$H/mount/box'" "$LOG" \
+   && grep -qF "vera unmount" "$LOG" \
+   && grep -qF "The container file is fine" "$LOG"; then
+  pass "failed dismount: exit $rc, names the mount point and vera unmount, no 'successfully'"
+else
+  fail "failed dismount (rc=$rc):"; cat "$LOG"
+fi
+
+# 6. A failed mount stops before the link.
+new_home mount_fail
+MOCK_VC_MOUNT_FAIL=1 run_create -s 10M box; rc=$?
+if [ "$rc" -ne 0 ] && [ ! -e "$H/box" ] && [ ! -L "$H/box" ] \
+   && grep -qF "could not mount" "$LOG" && grep -qF "vera delete box" "$LOG" \
+   && ! grep -qF "successfully" "$LOG"; then
+  pass "failed mount: exit $rc, not linked, names vera delete"
+else
+  fail "failed mount (rc=$rc):"; cat "$LOG"
+fi
+
+if [ "$FAILED" -ne 0 ]; then
+  exit 1
+fi
+echo "Test passed: plain create ends mounted and linked, --unmount and the refusals behave."
