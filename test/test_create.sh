@@ -99,6 +99,17 @@ for kind in dir file foreign leftover; do
   done
 done
 
+# 3b. A leftover link written relative with a trailing slash is still
+# recognized as vera's own (names vera clean), not as somebody else's link.
+new_home leftover_relative
+ln -s "mount/box/box/" "$H/box"
+run_create -s 10M box; rc=$?
+if [ "$rc" -ne 0 ] && nothing_created box && grep -qF "vera clean" "$LOG"; then
+  pass "relative leftover link: refused as vera's own, names vera clean"
+else
+  fail "relative leftover link (rc=$rc):"; cat "$LOG"
+fi
+
 # 4. Other refusals.
 new_home dotted
 run_create -s 10M box.hc; rc=$?
@@ -147,6 +158,36 @@ if [ "$rc" -ne 0 ] && [ ! -e "$H/box" ] && [ ! -L "$H/box" ] \
   pass "failed mount: exit $rc, not linked, names vera delete"
 else
   fail "failed mount (rc=$rc):"; cat "$LOG"
+fi
+
+# 7. --dry-run prints every step, changes nothing, and never claims
+# success; --debug (print and run) keeps the real success line. Under sh
+# a VAR=value prefix on a function call outlives it: reset the mock knobs.
+MOCK_VC_MOUNT_FAIL=0; MOCK_VC_DISMOUNT_FAIL=0
+for form in plain unmount vault; do
+  new_home "dry_$form"
+  case "$form" in
+    plain) args="-s 10M box" ;;
+    unmount) args="-s 10M box --unmount" ;;
+    vault) args="--vault" ;;
+  esac
+  run_create $args --dry-run < /dev/null; rc=$?
+  if [ "$rc" -eq 0 ] && [ "$(tail -1 "$LOG")" = "Dry run: nothing was changed." ] \
+     && ! grep -qF "created" "$LOG" && ! grep -qF "successfully" "$LOG" \
+     && [ ! -e "$H/volume/box" ] && [ ! -e "$H/volume/vera-state" ] \
+     && [ ! -e "$H/box" ] && [ ! -L "$H/box" ]; then
+    pass "create --dry-run ($form): ends 'Dry run: nothing was changed.', no success line"
+  else
+    fail "create --dry-run ($form) (rc=$rc):"; cat "$LOG"
+  fi
+done
+new_home debug_plain
+if run_create -s 10M box --debug < /dev/null \
+   && grep -qF "Container 'box' created: mounted at" "$LOG" \
+   && ! grep -qF "Dry run" "$LOG"; then
+  pass "create --debug: runs and keeps the success line"
+else
+  fail "create --debug:"; cat "$LOG"
 fi
 
 if [ "$FAILED" -ne 0 ]; then

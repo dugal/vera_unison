@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [v3.5.0] - 2026-12-16
+
+### Added
+- `vera create --clone <name> --on <SSD_NAME>` (no `:`) copies a local container onto an attached SSD at `/Volumes/<SSD_NAME>/volume`. It runs the same checks as a copy to another Mac (source present and dismounted; no container of that name, no non-empty `mount/<name>` and nothing at `<SSD>/<name>` on the SSD; enough free space; name rules; never `vera-state`), and refuses an SSD that is not attached or that macOS mounted under a suffixed name (`mySSD 1`). The copy goes to a hidden temp name, is compared by sha256, gets the clone marker, and only then is renamed into place; a failure or Ctrl-C removes the temp copy and never changes the source. It stops at copied: `vera mount <SSD_NAME>` resets the copy's pair state, and `vera sync <SSD_NAME>` refuses the name until then. No ssh or password needed. The README Quickstart now uses it instead of a manual `cp`.
+- `-c <name>` (repeatable) on `vera mount`, `vera unmount` and `vera sync` acts on the named containers only. A name with no container file (mount, unmount) or no mounted container in the run (sync) is refused before anything happens, naming every unknown name; one already in the requested state is reported and left. `vera mount -c` skips the y/n prompt and still mounts the state vault first on this machine; `vera unmount -c` dismounts the vault only when named, and then last, and ejects the SSD only when none of its containers is left mounted (saying which are left); `vera sync -c` still adds `-d` directories and refuses `-c vera-state`.
+
+### Changed
+- `vera create`, `vera mount`, `vera unmount`, `vera sync` and `vera delete` refuse an option written after the SSD or container name, and an extra name, before doing anything. Such options used to be dropped silently: `vera unmount mySSD -c alpha` dismounted every container and ejected the SSD, and `vera unmount mySSD -n` ejected. Put options first: `vera unmount -c alpha mySSD`.
+
+### Fixed
+- `vera create --dry-run` (plain, `--unmount` and `--vault`) ends with `Dry run: nothing was changed.` instead of a "created" success line.
+- `vera mount` no longer misreads `~/<name>` as somebody else's link when it points at the container written another way, such as relative with a trailing slash (`~/amazon -> mount/amazon/amazon/`) or with `//` or `/./`. v3.4.0 compared the link text literally, so such a link gave a false "mounted but not linked" warning and error and exit 1. The target is now normalized lexically (never resolved on disk, so a link to a dismounted container still counts), and the same check is used by `vera create`'s leftover-link refusal, `vera clean`'s leftover-link detection and `vera delete`. The "already exists" message for a link that is already right now reads "already links to the container".
+- `vera mount` checks veracrypt's exit status. A container veracrypt refuses (wrong password, an interrupted prompt) is reported as `veracrypt could not mount ...` and listed in a closing `Could not mount:` error, with exit 1; its clone marker is kept and no link is made. Before, the failure was ignored and the container was reported as "mounted but not linked", which pointed at the wrong problem.
+
 ## [v3.4.0] - 2026-12-15
 
 ### Added

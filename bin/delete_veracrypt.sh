@@ -84,7 +84,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.4.0"
+VERSION="v3.5.0"
 
 DEBUG_LEVEL=0
 INTERACTIVE=false
@@ -111,6 +111,7 @@ while getopts "hiDE" opt; do
   esac
 done
 shift $((OPTIND - 1))
+refuse_late_options "the first container name" 0 "$@"
 
 if [ $# -eq 0 ] && [ "$INTERACTIVE" = false ]; then
   error_msg "At least one container name is required; there is no implicit 'delete all'."
@@ -199,9 +200,9 @@ symlink_into_mount_dir() {
   local name="$1" link="$BASE_DIR/$1" t
   [ -L "$link" ] || return 1
   t=$(readlink "$link") || return 1
-  t="${t%/}"
+  t=$(norm_link_target "$BASE_DIR" "$t")
   case "$t" in
-    "$MOUNT_DIR/$name/$name"|"$BASE_REAL/mount/$name/$name"|"mount/$name/$name") return 0 ;;
+    "$MOUNT_DIR/$name/$name"|"$BASE_REAL/mount/$name/$name") return 0 ;;
   esac
   return 1
 }

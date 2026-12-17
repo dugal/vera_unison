@@ -253,7 +253,7 @@ expect_refusal "--on without --clone" "--on <host>: needs --clone <name>" --on p
 expect_refusal "pull with --on" "takes no --on" --clone peer:box --on other:
 expect_refusal "push without --on" "needs a destination" --clone kit
 expect_refusal "--on with a path" "takes no path after the ':'" --clone kit --on peer:/tmp
-expect_refusal "--on an SSD name" "is not supported yet" --clone kit --on mySSD
+expect_refusal "--on an SSD that is not attached" "No SSD named 'mySSD' is attached" --clone kit --on mySSD
 expect_refusal "--stdin on a push" "--stdin does not apply to a push" --clone kit --on peer: --stdin
 expect_refusal "--replace with --clone" "apply only with --from" --replace --clone peer:box
 expect_refusal "--unmount with --clone" "--unmount does not apply to --clone" --unmount --clone peer:box
@@ -414,6 +414,108 @@ if [ "$rc" -ne 0 ] && summary_kit "$out" | grep -qF "refused: clone not reset on
 else
   fail "peer marker: rc=$rc"; echo "$out"
 fi
+
+#############################################################################
+echo "12. onto an attached SSD: copied, verified, marked; mount resets; sync refuses until then"
+#############################################################################
+# The SSD lives under a stand-in /Volumes. cp is wrapped so a copy can fail
+# part way (MOCK_CP_FAIL=1 writes a few bytes, then fails) or come out
+# different (MOCK_CP_CORRUPT=1).
+VOLS="$T/Volumes"
+cat > "$BIN/cp" <<'MOCK'
+#!/usr/bin/env bash
+if [ "${MOCK_CP_FAIL:-0}" = 1 ]; then head -c 7 "$1" > "$2"; exit 1; fi
+/bin/cp "$@" || exit 1
+[ "${MOCK_CP_CORRUPT:-0}" = 1 ] && printf x >> "$2"
+exit 0
+MOCK
+chmod +x "$BIN/cp"
+S="$VOLS/mySSD"
+ssd_setup() {
+  setup
+  rm -rf "$VOLS"; mkdir -p "$S/volume"
+}
+run_create_ssd() { VERA_SYNC_VOLUMES_DIR="$VOLS" run_create "$@"; }
+expect_ssd_refusal() {  # <what> <pattern> <create args...>
+  local what="$1" pat="$2" out rc
+  shift 2
+  out=$(run_create_ssd "$@"); rc=$?
+  if [ "$rc" -ne 0 ] && grep -qF -- "$pat" <<< "$out" && nothing_copied "$S/volume" kit; then
+    pass "ssd: $what: refused, nothing copied"
+  else
+    fail "ssd: $what: rc=$rc, expected '$pat', SSD volume: $(ls -A "$S/volume" 2>&1)"; echo "$out"
+  fi
+}
+
+ssd_setup
+src_sha=$(sha "$L/volume/kit.hc")
+out=$(run_create_ssd --clone kit --on mySSD); rc=$?
+if [ "$rc" -eq 0 ] && [ "$(sha "$S/volume/kit.hc")" = "$src_sha" ] && [ -f "$S/volume/.kit.vera-clone" ] \
+   && [ ! -e "$S/volume/.kit.vera-partial" ] && [ ! -e "$L/.vcmock" ] && ! [ -s "$SSH_LOG" ]; then
+  pass "ssd: copy matches, marker written, no partial, nothing mounted, no ssh"
+else
+  fail "ssd: rc=$rc, SSD volume: $(ls -A "$S/volume")"; echo "$out"
+fi
+grep -qF "vera mount mySSD" <<< "$out" && grep -qF "vera sync mySSD" <<< "$out" \
+  && pass "ssd: names vera mount mySSD, then vera sync mySSD" || fail "ssd: next steps missing"
+[ "$(sha "$L/volume/kit.hc")" = "$src_sha" ] && pass "ssd: source unchanged" || fail "ssd: source changed"
+
+# vera sync refuses the marked name on the SSD side before its first mount.
+mkdir -p "$S/mount/kit/kit" "$S/mount/kit/.unison" "$L/mount/kit/kit" "$L/mount/kit/.unison"
+ln -s "$S/mount/kit/kit" "$S/kit"; ln -s "$L/mount/kit/kit" "$L/kit"
+printf '%s\n' "$S/volume/kit.hc $S/mount/kit" "$L/volume/kit.hc $L/mount/kit" > "$L/.vcmock"
+out=$(PATH="$BIN:$PATH" HOME="$L" VERA_SYNC_VOLUMES_DIR="$VOLS" env -u UNISON "$PROJECT_ROOT/bin/sync_volumes.sh" --dry-run mySSD 2>&1 </dev/null); rc=$?
+if [ "$rc" -ne 0 ] && grep -qF "refused: clone not reset" <<< "$out" && ! grep -q 'Would run.*unison vera-sync' <<< "$out"; then
+  pass "ssd: vera sync mySSD refuses the marked clone, no unison run"
+else
+  fail "ssd: sync with a marked clone on the SSD: rc=$rc"; echo "$out"
+fi
+
+# vera mount mySSD resets the pair state and drops the marker.
+ssd_setup
+run_create_ssd --clone kit --on mySSD >/dev/null
+out=$(VERA_SYNC_VOLUMES_DIR="$VOLS" run_mount_at "$L" mySSD); rc=$?
+if [ ! -e "$S/volume/.kit.vera-clone" ] && [ -d "$S/mount/kit/.unison" ] && [ -z "$(ls -A "$S/mount/kit/.unison")" ] \
+   && [ "$(readlink "$S/kit")" = "$S/mount/kit/kit" ] && grep -qF "is a clone" <<< "$out"; then
+  pass "ssd: vera mount mySSD reset the pair state, removed the marker, linked"
+else
+  fail "ssd: mount after clone: rc=$rc"; echo "$out"
+fi
+
+ssd_setup
+out=$(run_create_ssd --clone kit --on mySSD --dry-run); rc=$?
+[ "$rc" -eq 0 ] && grep -qF "Dry run: nothing was changed." <<< "$out" && nothing_copied "$S/volume" kit \
+  && pass "ssd --dry-run: plan printed, nothing copied" || { fail "ssd --dry-run: rc=$rc"; echo "$out"; }
+
+ssd_setup; echo "$L/volume/kit.hc $L/mount/kit" > "$L/.vcmock"
+expect_ssd_refusal "source mounted" "is mounted on this machine" --clone kit --on mySSD
+ssd_setup; expect_ssd_refusal "no such container" "No container named 'nope'" --clone nope --on mySSD
+ssd_setup; make_container "$S" kit
+out=$(run_create_ssd --clone kit --on mySSD); rc=$?
+[ "$rc" -ne 0 ] && grep -qF "already exists on SSD 'mySSD'" <<< "$out" && [ ! -e "$S/volume/.kit.vera-clone" ] \
+  && pass "ssd: container already on the SSD: refused" || { fail "ssd: existing: rc=$rc"; echo "$out"; }
+ssd_setup; mkdir -p "$S/mount/kit"; : > "$S/mount/kit/x"; expect_ssd_refusal "mount dir not empty" "$S/mount/kit exists and is not empty" --clone kit --on mySSD
+ssd_setup; mkdir -p "$S/kit"; expect_ssd_refusal "<SSD>/kit occupied" "$S/kit already exists" --clone kit --on mySSD
+ssd_setup; ln -s /nowhere "$S/kit"; expect_ssd_refusal "<SSD>/kit a link" "$S/kit is a link to '/nowhere'" --clone kit --on mySSD
+ssd_setup; MOCK_DF_FREE_KB=1 expect_ssd_refusal "not enough free space" "Not enough free space" --clone kit --on mySSD
+ssd_setup; mkdir -p "$VOLS/mySSD 1"; expect_ssd_refusal "ordinal-suffixed mount" "ordinal-suffixed" --clone kit --on mySSD
+ssd_setup; expect_ssd_refusal "SSD name with '/'" "is not an SSD name" --clone kit --on my/SSD
+ssd_setup; expect_ssd_refusal "the vault" "never cloned" --clone vera-state --on mySSD
+ssd_setup; expect_ssd_refusal "--stdin" "--stdin does not apply to a push" --clone kit --on mySSD --stdin
+ssd_setup; expect_ssd_refusal "-s" "-s does not apply to --clone" -s 1G --clone kit --on mySSD
+ssd_setup; expect_ssd_refusal "--unmount" "--unmount does not apply" --unmount --clone kit --on mySSD
+ssd_setup; expect_ssd_refusal "another name" "keeps its source's name" --clone kit --on mySSD other
+
+ssd_setup
+src_sha=$(sha "$L/volume/kit.hc")
+out=$(MOCK_CP_FAIL=1 run_create_ssd --clone kit --on mySSD); rc=$?
+[ "$rc" -ne 0 ] && nothing_copied "$S/volume" kit && grep -qF "The source was not changed." <<< "$out" \
+  && [ "$(sha "$L/volume/kit.hc")" = "$src_sha" ] \
+  && pass "ssd: a copy failing part way leaves nothing at the temp or final name" || { fail "ssd cp fail: rc=$rc, $(ls -A "$S/volume")"; echo "$out"; }
+ssd_setup
+out=$(MOCK_CP_CORRUPT=1 run_create_ssd --clone kit --on mySSD); rc=$?
+[ "$rc" -ne 0 ] && grep -qF "does not match the source" <<< "$out" && nothing_copied "$S/volume" kit \
+  && pass "ssd: sha256 mismatch: refused, partial removed, nothing placed" || { fail "ssd corrupt: rc=$rc"; echo "$out"; }
 
 if [ "$FAILED" -ne 0 ]; then
   exit 1

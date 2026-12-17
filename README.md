@@ -40,11 +40,12 @@ Syncing a container with a copy of it on an SSD, end to end:
 #    --unmount leaves it dismounted, so the file can be copied
 vera create -s 5G mydata --unmount
 
-# 2. Copy the container file to your SSD's volume/ directory
-mkdir -p /Volumes/mySSD/volume
-cp ~/volume/mydata /Volumes/mySSD/volume/
+# 2. Copy the container file to your SSD's volume/ directory, checked
+#    by sha256 and marked as a copy
+vera create --clone mydata --on mySSD
 
-# 3. Mount the local copy, then the SSD copy
+# 3. Mount the local copy, then the SSD copy (its first mount resets
+#    the sync state the copy carried over)
 vera mount
 vera mount mySSD
 
@@ -67,7 +68,11 @@ Both copies open with the same password: a copied container keeps its
 header. `vera unmount mySSD` dismounts every container mounted from the SSD
 and then ejects it, unless a dismount fails, you declined one under `-i`, or
 you passed `-n`; the local copy stays mounted, and `vera unmount` with no SSD
-name dismounts it. Another Mac joins the same way: copy the container file
+name dismounts it. To act on one container only, name it with `-c`
+(repeatable): `vera mount -c mydata mySSD` mounts just that one without the
+y/n prompt, `vera sync -c mydata mySSD` syncs only it, and
+`vera unmount -c mydata mySSD` dismounts only it, ejecting the SSD once none
+of its containers is left mounted. Another Mac joins the same way: copy the container file
 from the SSD into that Mac's `~/volume/`, then mount both copies there. Or,
 if both Macs run vera and reach each other over ssh, copy it directly with
 `vera create --clone mydata --on <host>:` (see "Clone a container to or from
@@ -115,7 +120,7 @@ a throwaway ~10MB encrypted container in an isolated temp `$HOME`
 `vera delete` (typed confirmation on stdin), and finally makes a second
 container from a small synthetic tree with `vera create --from`, checks the
 copy with native tools, and deletes it. This is the tier that actually
-exercises every command in the Quickstart, not just `sync`:
+exercises the Quickstart's create, mount, sync and unmount, not just `sync`:
 
 ```bash
 sudo -v                   # cache sudo credentials first
@@ -141,9 +146,9 @@ default for both commands remains an interactive prompt.
 | Subcommand | Description |
 |---|---|
 | `vera create` | Create a new VeraCrypt container of a given size, initialize its top-level directory and `.unison` state directory, and leave it mounted and linked at `~/<name>` (`--unmount` to dismount it instead). `--from <path>` sizes the container from a local directory tree, copies the tree in and leaves it mounted (see "Create a container from an existing directory"). `--clone` copies a container to or from another Mac running vera (see "Clone a container to or from another Mac"). `--vault` creates this machine's state vault instead (see "The state vault") |
-| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory. It never links over something already at `<base>/<name>` (a real folder or file, or a link to somewhere else): it leaves that alone with a warning, keeps the container mounted, and exits 1 listing every container it could not link. Move the entry aside and run `vera mount` again. A clone's first mount also resets its copied pair state |
-| `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD |
-| `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH |
+| `vera mount` | Walk a `volume/` directory, prompt per container, mount each, link `<base>/<name>` into the container, and make sure the container has its `.unison` state directory. It never links over something already at `<base>/<name>` (a real folder or file, or a link to somewhere else): it leaves that alone with a warning, keeps the container mounted, and exits 1 listing every container it could not link. Move the entry aside and run `vera mount` again. A clone's first mount also resets its copied pair state. `-c <name>` (repeatable) mounts only the named containers, without the y/n prompt (the state vault still goes first on this machine) |
+| `vera unmount` | Unmount all containers under a base directory and optionally eject the SSD. `-c <name>` (repeatable) unmounts only the named containers (the vault only when named, and then last); the SSD is ejected only when none of its containers is left mounted |
+| `vera sync` | Discover mounted containers and sync `$HOME/<name>` into each, locally or over SSH. `-c <name>` (repeatable) limits the run to the named containers; `-d` directories are still added |
 | `vera diag` | Read-only diagnostics: `sync` compares vera sync's last-sync record for each target against on-disk Unison archives per side; `profile` reports which baseline ignore patterns and preferences a profile is missing |
 | `vera clean` | Remove vera's own dead residue on this machine, plaintext or in the state vault: deletes the state vera never reads again and what a container or `-d` directory removed by hand left behind, after one confirmation, and never moves state anywhere (see "Cleaning up: `vera clean`") |
 | `vera delete` | Retire containers on this machine: dismount each named container, delete its container file, its mount directory, its `~/<name>` link and its archives in the state vault, and report what the other side of each pairing still holds. Every name is checked first, and you must type every name to confirm; `-i` offers one at a time, `--dry-run` shows what would happen (see "Retiring a container: `vera delete`") |
@@ -158,6 +163,11 @@ default for both commands remains an interactive prompt.
 command, then run it) and `--dry-run` (print each command, run nothing).
 The two cannot be combined. They replace `-D` and `-E`,
 which were removed in v3.0.0 and now exit 1 naming the replacement.
+
+Options go before the SSD or container name: `vera unmount -n mySSD`, not
+`vera unmount mySSD -n`. An option after the name is refused (it used to be
+ignored silently); long options such as `--dry-run` still work in either
+place.
 
 ## Usage
 
@@ -187,7 +197,7 @@ to link, or run `vera unmount` before copying:
 
 ```bash
 vera create -s 5G mydata --unmount
-cp ~/volume/mydata /Volumes/mySSD/volume/
+vera create --clone mydata --on mySSD     # onto an attached SSD
 ```
 
 If the final dismount fails, `vera create` says the container is still
@@ -274,6 +284,7 @@ nothing.
 vera create --clone mini:notes --dry-run   # check both ends, show the plan
 vera create --clone mini:notes             # pull: copy 'notes' from mini to here
 vera create --clone notes --on mini:       # push: copy 'notes' from here to mini
+vera create --clone notes --on mySSD       # copy 'notes' onto the SSD at /Volumes/mySSD
 ```
 
 `--clone` copies an existing container file, block for block, between two
@@ -289,6 +300,15 @@ source's password and sudo. **Push** (`--clone <name> --on <host>:`) copies
 a container from here into `~/volume` on `<host>` and stops there: run
 `vera mount` on `<host>` next, then `vera sync -r <host>` from here. A push
 needs no password, since nothing is mounted.
+
+**Onto an SSD** (`--clone <name> --on <SSD_NAME>`, no `:`) copies a
+container from here into `/Volumes/<SSD_NAME>/volume` and, like a push,
+stops there: run `vera mount <SSD_NAME>` next (it resets the copy's pair
+state, below), then `vera sync <SSD_NAME>`. It runs the same checks
+against the SSD (no container of that name, no non-empty `mount/<name>`,
+nothing at `<SSD>/<name>`, enough free space) and refuses an SSD that is
+not attached or that macOS mounted under a suffixed name (`mySSD 1`).
+Needs neither ssh nor a password.
 
 **Same key.** The copy is the same encrypted volume: it shares the source's
 master key and password, so one captured key unlocks both. `vera create
@@ -313,10 +333,11 @@ free space; the other machine is not macOS, cannot be reached with ssh key
 authentication, or runs a vera older than v3.4.0; the name is `vera-state`
 (the state vault is never cloned) or holds anything but letters, digits,
 `_` and `-`; a name after the options differs from the source's. `-s`,
-`--from` and `--vault` do not combine with `--clone`, and `--on <SSD_NAME>`
-is not supported yet.
+`--from` and `--vault` do not combine with `--clone`.
 
-**The copy is checked.** It goes over `rsync --partial` to a hidden temp
+**The copy is checked.** Onto an SSD it is a local `cp` to a hidden temp
+name, compared by sha256 and renamed into place only on a match. To or
+from another Mac it goes over `rsync --partial` to a hidden temp
 name at the destination, resumes up to three times if the connection
 drops, and is compared by sha256 on both ends; only a match is renamed into
 place. On a failure or Ctrl-C the temp copy is removed (or named, if the
@@ -359,10 +380,15 @@ Variants:
 ```bash
 vera unmount -i mySSD     # prompt before each unmount
 vera unmount -n mySSD     # unmount but do not eject
+vera mount -c mydata mySSD    # mount only 'mydata' from the SSD (repeatable)
+vera sync -c mydata mySSD     # sync only 'mydata'
+vera unmount -c mydata mySSD  # unmount only 'mydata'
+vera create --clone mydata --on mySSD   # put a copy of a local container on the SSD
 ```
 
 The SSD is ejected only when every container mounted from it came down: if a
-dismount fails, or you decline one under `-i`, the SSD is left mounted.
+dismount fails, you decline one under `-i`, or `-c` leaves others mounted,
+the SSD is left mounted (`vera unmount` says which).
 
 **Keep the SSD name stable.** `vera` addresses the drive at
 `/Volumes/<SSD>`, which macOS derives from the drive's volume name. Give
@@ -476,6 +502,7 @@ containers are read from `~/volume/` and mounted under
 
 ```bash
 vera mount                # no SSD name -> use $HOME as base directory
+vera mount -c mydata      # mount only 'mydata' (and the state vault first, if not mounted)
 vera unmount              # unmount only; no eject
 ```
 
@@ -861,6 +888,7 @@ is never implied, whether or not the remote runs VeraCrypt; every
 | The local and remote directories have different names | Not supported; cannot be expressed | vera pairs directories by name |
 | Linux | Not supported | vera relies on macOS-only tools |
 | `vera sync` with no SSD and no `-r` | Refused | There is nothing to sync to |
+| An option after the SSD or container name (`vera unmount mySSD -c alpha`, `vera create box -s 5G`) | Refused before anything happens, on every subcommand | Options are read only up to the first name. An option after it used to be dropped silently, so `vera unmount mySSD -c alpha` dismounted every container and ejected the SSD. Put options first: `vera unmount -c alpha mySSD` |
 | A flag that does not apply in the mode: `-a`, `--addversionno` or `--allow-unvaulted-peer` without `-r`; an `SSD_NAME` with `-r` | Refused, exit 1, before any sync | A flag that would be silently ignored hides a mistake |
 | `-X` or `-p` (removed in v3.0.0) | Refused, exit 1, naming `--plain-peer` | Kind is detected per name; the remaining consent is per name |
 | A local `vera` older than v2.4.0 syncs with an SSH host whose state is already in a container or vault | **Not prevented:** the sync fails with "inconsistent state" | The older version does not tell the remote's Unison where its state is. Upgrade every node. |

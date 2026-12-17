@@ -118,7 +118,7 @@ for n in free ours; do
 done
 grep -qF "Creating symbolic link: $H/free -> $H/mount/free/free" <<< "$out" \
   && pass "free: creation message" || fail "free: no creation message"
-grep -qF "Symbolic link '$H/ours' already exists." <<< "$out" \
+grep -qF "'$H/ours' already links to the container." <<< "$out" \
   && pass "ours: already-exists message" || fail "ours: no already-exists message"
 
 if [ -d "$H/dir" ] && [ ! -L "$H/dir" ] && [ "$(ls -A "$H/dir")" = "KEEP" ]; then
@@ -187,6 +187,25 @@ if [ "$rc4" -eq 1 ] && grep -q '^ERROR: Mounted but not linked: bare$' <<< "$out
   pass "no internal dir: counted as not linked, exit 1"
 else
   fail "no internal dir: exit $rc4"; echo "$out4"
+fi
+
+#############################################################################
+# 8. A link to the internal dir written relative, with a trailing slash
+#    (how a link made by hand as `ln -s mount/<n>/<n>/ ~/<n>` reads), is
+#    the container's own link: no warning, no error, exit 0, link untouched.
+#############################################################################
+H="$TEST_DIR/home-rel"; mkdir -p "$H/volume"; : > "$MOUNTED"
+: > "$H/volume/rel.hc"; : > "$H/volume/dots.hc"
+ln -s "mount/rel/rel/" "$H/rel"
+ln -s "$H//mount/./dots/dots" "$H/dots"
+out5=$(run_mount); rc5=$?
+if [ "$rc5" -eq 0 ] && ! grep -q "WARNING\|ERROR" <<< "$out5" \
+   && [ "$(readlink "$H/rel")" = "mount/rel/rel/" ] \
+   && grep -qF "'$H/rel' already links to the container." <<< "$out5" \
+   && grep -qF "'$H/dots' already links to the container." <<< "$out5"; then
+  pass "relative and '//' '/./' spellings: linked, no warning, exit 0, link left as it was"
+else
+  fail "relative link: exit $rc5"; echo "$out5"
 fi
 
 if [ "$FAILED" -ne 0 ]; then

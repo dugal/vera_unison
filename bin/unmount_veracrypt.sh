@@ -7,7 +7,12 @@
 #
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} [-i] [-n] [--debug|--dry-run] [-h] [SSD_NAME]"
+  echo "Usage: ${VERA_PROG:-$0} [-c <name>]... [-i] [-n] [--debug|--dry-run] [-h] [SSD_NAME]"
+  echo "  -c   Unmount only the named container (repeatable); the state vault"
+  echo "       only when named, and then last. A name with no container file is"
+  echo "       refused before anything is dismounted; one not mounted is"
+  echo "       reported. The SSD is ejected only when none of its containers"
+  echo "       is left mounted."
   echo "  -i   Interactive (prompt before unmounting each container)"
   echo "  -n   No eject"
   echo "  --debug    Print each command, then run it"
@@ -18,6 +23,7 @@ usage() {
   echo "Examples:"
   echo "  ${VERA_PROG:-$0} mySSD    # unmount containers under /Volumes/mySSD, then eject"
   echo "  ${VERA_PROG:-$0}          # unmount containers under \$HOME, no ejection"
+  echo "  ${VERA_PROG:-$0} -c notes # unmount only 'notes' under \$HOME"
 }
 
 # Function to source a sibling library, resolved relative to this script.
@@ -38,11 +44,12 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.4.0"
+VERSION="v3.5.0"
 
 INTERACTIVE=false
 NOEJECT=false
 DEBUG_LEVEL=0
+SELECTED=()
 
 # Strip the long-only --debug / --dry-run before getopts (short
 # options only).
@@ -57,9 +64,10 @@ set -- ${_args+"${_args[@]}"}
 
 [[ "${1:-}" == "--version" ]] && { echo "$VERSION"; exit 0; }
 [[ "${1:-}" == "--help" ]] && { usage; exit 0; }
-while getopts "hinDE" opt; do
+while getopts "hinc:DE" opt; do
   case $opt in
     h) usage; exit 0 ;;
+    c) SELECTED+=("$OPTARG") ;;
     i) INTERACTIVE=true ;;
     n) NOEJECT=true ;;
     D|E) refuse_removed_debug_flag "$opt" ;;
@@ -67,6 +75,7 @@ while getopts "hinDE" opt; do
   esac
 done
 shift $((OPTIND - 1))
+refuse_late_options "the SSD name" 1 "$@"
 
 # localhost mode is the default when SSD_NAME is omitted. LOCALHOST
 # stays as the internal marker driving the eject-skip branches below.
@@ -77,7 +86,9 @@ if [ -z "$SSD_NAME" ]; then
   BASE_DIR="$HOME"
 else
   LOCALHOST=false
-  BASE_DIR="/Volumes/$SSD_NAME"
+  # VERA_SYNC_VOLUMES_DIR overrides /Volumes (test-only, the same seam as
+  # vera mount and vera sync).
+  BASE_DIR="${VERA_SYNC_VOLUMES_DIR:-/Volumes}/$SSD_NAME"
 
   if [ ! -d "$BASE_DIR" ]; then
     error_msg "SSD '$SSD_NAME' not mounted at '$BASE_DIR'."
@@ -85,9 +96,36 @@ else
   fi
 fi
 
+if [ ${#SELECTED[@]} -gt 0 ]; then
+  require_selected_containers "$BASE_DIR/volume" "${SELECTED[@]}"
+fi
+
 info_msg "Unmounting VeraCrypt containers from '$BASE_DIR'..."
 
 MOUNTED_VOLUMES=$(veracrypt --text --list 2>/dev/null | grep "$BASE_DIR" | awk '{print $2}')
+
+# With -c, keep only the named containers; the rest stay mounted and are
+# remembered so the eject decision can see them.
+LEFT_MOUNTED=""
+if [ ${#SELECTED[@]} -gt 0 ]; then
+  _kept="" _seen=""
+  for _v in $MOUNTED_VOLUMES; do
+    _b="$(basename "$_v")"; _b="${_b%.*}"
+    if word_in "$_b" "${SELECTED[@]}"; then
+      _kept="$_kept$_v"$'\n'
+      _seen="$_seen $_b"
+    else
+      LEFT_MOUNTED="$LEFT_MOUNTED $_b"
+    fi
+  done
+  for _n in "${SELECTED[@]}"; do
+    case " $_seen " in
+      *" $_n "*) ;;
+      *) info_msg "'$_n' is not mounted from '$BASE_DIR'; nothing to do for it." ;;
+    esac
+  done
+  MOUNTED_VOLUMES="$_kept"
+fi
 
 # The state vault is dismounted LAST, so it stays up until every
 # container whose sync could need it is down.
@@ -104,6 +142,10 @@ MOUNTED_VOLUMES="$(printf '%s%s' "$_others" "$_vault")"
 
 if [ -z "$MOUNTED_VOLUMES" ]; then
   info_msg "No VeraCrypt containers currently mounted from '$BASE_DIR'."
+  if [ -n "$LEFT_MOUNTED" ] && [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
+    info_msg "Containers remain mounted from '$BASE_DIR' (not named with -c):$LEFT_MOUNTED; not ejecting SSD '$SSD_NAME'."
+    exit 0
+  fi
   # Possibly still eject if not -l or -n
   if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
     info_msg "Ejecting SSD '$SSD_NAME'..."
@@ -152,6 +194,8 @@ if [ "$LOCALHOST" = false ] && [ "$NOEJECT" = false ]; then
     exit 1
   elif [ -n "$DECLINED" ]; then
     info_msg "Containers remain mounted; not ejecting SSD '$SSD_NAME'."
+  elif [ -n "$LEFT_MOUNTED" ]; then
+    info_msg "Containers remain mounted from '$BASE_DIR' (not named with -c):$LEFT_MOUNTED; not ejecting SSD '$SSD_NAME'."
   else
     info_msg "Ejecting SSD '$SSD_NAME'..."
     run_cmd_with_optional_sudo false diskutil eject "$BASE_DIR"

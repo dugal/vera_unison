@@ -19,10 +19,10 @@ esac
 usage() {
   cat <<EOF
 Usage: $0 [-h|--help]
-  Unit test for home_link_state: free, ours, foreign-link (live and
-  dangling, and a link to the same directory written in another form),
-  occupied (directory, file, fifo), and a dangling link to the expected
-  target classified as ours.
+  Unit test for home_link_state: free, ours (absolute, relative, trailing
+  slash, '//' and '/./' spellings, live or dangling), foreign-link (another
+  target, live or dangling, or through '..'), and occupied (directory,
+  file, fifo).
   Example: $0
 EOF
 }
@@ -67,7 +67,23 @@ expect c4 foreign-link "dangling link to another target"
 
 mkdir -p "$B/mount/c5/c5"
 ln -s "mount/c5/c5" "$B/c5"
-expect c5 foreign-link "relative link to the internal dir (not the form vera writes)"
+expect c5 ours "relative link to the internal dir"
+
+# Other spellings of the same target are ours too; normalization is
+# lexical, so it holds while the container is dismounted (dangling).
+mkdir -p "$B/mount/r1/r1"
+ln -s "mount/r1/r1/" "$B/r1"
+expect r1 ours "relative link with a trailing slash"
+ln -s "mount/r2/r2/" "$B/r2"
+expect r2 ours "relative link with a trailing slash, dangling"
+ln -s "$B//mount/./r3/r3/" "$B/r3"
+expect r3 ours "absolute link with '//', '/./' and a trailing slash, dangling"
+ln -s "./mount/r4/r4" "$B/r4"
+expect r4 ours "relative link starting './'"
+ln -s "mount/r5/other" "$B/r5"
+expect r5 foreign-link "relative link to another directory"
+ln -s "../elsewhere/mount/r6/r6" "$B/r6"
+expect r6 foreign-link "relative link through '..' (left as written)"
 
 mkdir "$B/c6"
 expect c6 occupied "real directory"

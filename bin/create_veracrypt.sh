@@ -22,6 +22,7 @@ usage() {
   echo "       ${VERA_PROG:-$0} --from <path> [-s <size>] [--replace] [--checksum] [-v <dir>] [-m <dir>] [--stdin] [--debug|--dry-run] [<container_name>]"
   echo "       ${VERA_PROG:-$0} --clone <host>:<name> [--stdin] [--debug|--dry-run]"
   echo "       ${VERA_PROG:-$0} --clone <name> --on <host>: [--debug|--dry-run]"
+  echo "       ${VERA_PROG:-$0} --clone <name> --on <SSD_NAME> [--debug|--dry-run]"
   echo "       ${VERA_PROG:-$0} --vault [-s <size>] [-v <volume_directory>] [-m <mount_directory>] [--stdin] [--debug|--dry-run]"
   echo "  (plain form)       Create an empty container, initialize its top-level"
   echo "                     directory, and leave it mounted at ~/mount/<name> and"
@@ -60,6 +61,11 @@ usage() {
   echo "                     Copy local container <name> to ~/volume on <host> and"
   echo "                     mark it as a clone; run vera mount on <host> next (it"
   echo "                     resets the copied pair state). Needs no password."
+  echo "  --clone <name> --on <SSD_NAME>"
+  echo "                     Copy local container <name> to /Volumes/<SSD_NAME>/volume"
+  echo "                     (no ':' means an attached SSD), verify it by sha256 and"
+  echo "                     mark it as a clone; run vera mount <SSD_NAME> next (it"
+  echo "                     resets the copied pair state), then vera sync <SSD_NAME>."
   echo "                     A clone keeps its source's name and shares its master"
   echo "                     key and password; --from makes a new key. Names may hold"
   echo "                     only letters, digits, '_' and '-'. vera on <host> must"
@@ -88,6 +94,7 @@ usage() {
   echo "  ${VERA_PROG:-$0} --from ~/notes --replace"
   echo "  ${VERA_PROG:-$0} --clone mini:notes"
   echo "  ${VERA_PROG:-$0} --clone notes --on mini:"
+  echo "  ${VERA_PROG:-$0} --clone notes --on mySSD"
   echo "  ${VERA_PROG:-$0} --vault"
 }
 
@@ -109,7 +116,7 @@ source_library() {
 # Source libaries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.4.0"
+VERSION="v3.5.0"
 
 # Default variables
 VOLUME_DIR="volume"
@@ -185,6 +192,7 @@ while getopts "hs:v:m:DE" opt; do
   esac
 done
 shift $((OPTIND - 1))
+refuse_late_options "the container name" 1 "$@"
 
 CONTAINER_NAME="${1:-}"
 
@@ -385,15 +393,22 @@ if [ "$CLONE_GIVEN" = true ]; then
       case "$ON_TARGET" in
         *:) CLONE_HOST="${ON_TARGET%:}" ;;
         *:*) clone_refuse "--on <host>: takes no path after the ':'; the copy always goes to ~/volume on <host>." ;;
-        *) refuse_not_yet "--clone <name> --on <SSD_NAME>" ;;
+        *) CLONE_DIR=ssd; CLONE_SSD="$ON_TARGET" ;;
       esac
       ;;
   esac
 
-  case "$CLONE_HOST" in
-    ''|-*|*[!A-Za-z0-9._@-]*)
-      clone_refuse "'$CLONE_HOST' is not a host vera can clone to or from: use an ssh host name or alias (letters, digits, '.', '_', '-', '@')." ;;
-  esac
+  if [ "$CLONE_DIR" = ssd ]; then
+    case "$CLONE_SSD" in
+      ''|-*|*/*|.|..)
+        clone_refuse "'$CLONE_SSD' is not an SSD name: give the name it is attached under in /Volumes (or <host>: with the ':' to copy to another machine)." ;;
+    esac
+  else
+    case "$CLONE_HOST" in
+      ''|-*|*[!A-Za-z0-9._@-]*)
+        clone_refuse "'$CLONE_HOST' is not a host vera can clone to or from: use an ssh host name or alias (letters, digits, '.', '_', '-', '@')." ;;
+    esac
+  fi
   case "$CLONE_NAME" in
     ''|-*|*[!A-Za-z0-9_-]*)
       clone_refuse "'$CLONE_NAME' cannot be cloned: a cloned container's name may hold only letters, digits, '_' and '-'." ;;
@@ -405,8 +420,90 @@ if [ "$CLONE_GIVEN" = true ]; then
     clone_refuse "A clone keeps its source's name ('$CLONE_NAME'): vera sync pairs containers by name. Leave the name out, or give '$CLONE_NAME'."
   fi
   CONTAINER_NAME="$CLONE_NAME"
-  if [ "$CLONE_DIR" = push ] && [ "$USE_STDIN" = true ]; then
+  if [ "$CLONE_DIR" != pull ] && [ "$USE_STDIN" = true ]; then
     clone_refuse "--stdin does not apply to a push: nothing is mounted here or there."
+  fi
+
+  # ---- Onto an attached SSD: a local copy into <SSD>/volume, checked like a
+  # push to a host, and like one it stops at copied and marked. The SSD's
+  # first vera mount resets the copied pair state; vera sync refuses the name
+  # on the SSD side until then.
+  if [ "$CLONE_DIR" = ssd ]; then
+    SSD_BASE="${VERA_SYNC_VOLUMES_DIR:-/Volumes}/$CLONE_SSD"
+    if [ ! -d "$SSD_BASE" ]; then
+      clone_refuse "No SSD named '$CLONE_SSD' is attached ('$SSD_BASE' does not exist). To copy to another machine instead, write the host with a ':' (--on $CLONE_SSD:)."
+    fi
+    _drift=$(detect_ssd_ordinal_drift "$CLONE_SSD")
+    if [ -n "$_drift" ]; then
+      clone_refuse "SSD '$CLONE_SSD' is also mounted as '$_drift' (an ordinal-suffixed mount): eject it and attach it again cleanly. Nothing was copied."
+    fi
+    info_msg "Checking '$CLONE_NAME' on this machine and on SSD '$CLONE_SSD'..."
+    LOCAL_FACTS=$(sh -c "$(clone_probe_sh "$CLONE_NAME" "")")
+    SSD_FACTS=$(HOME="$SSD_BASE" sh -c "$(clone_probe_sh "$CLONE_NAME" "")")
+    SRC_FILE=$(clone_fact "$LOCAL_FACTS" file)
+    SRC_SIZE=$(clone_fact "$LOCAL_FACTS" size)
+    [ -n "$SRC_FILE" ] || clone_refuse "No container named '$CLONE_NAME' in ~/volume on this machine."
+    if [ "$(clone_fact "$LOCAL_FACTS" mounted)" = yes ]; then
+      clone_refuse "'$CLONE_NAME' is mounted on this machine; a block copy of a mounted container is not consistent. Dismount it first: vera unmount"
+    fi
+    _df=$(clone_fact "$SSD_FACTS" file)
+    [ -z "$_df" ] || clone_refuse "A container named '$CLONE_NAME' already exists on SSD '$CLONE_SSD': $SSD_BASE/volume/$_df."
+    [ "$(clone_fact "$SSD_FACTS" mountdir)" != nonempty ] ||
+      clone_refuse "$SSD_BASE/mount/$CLONE_NAME exists and is not empty."
+    case "$(clone_fact "$SSD_FACTS" link)" in
+      free) ;;
+      link:*) clone_refuse "$SSD_BASE/$CLONE_NAME is a link to '$(clone_fact "$SSD_FACTS" link | sed 's/^link://')'; the clone's link needs that name on the SSD." ;;
+      *) clone_refuse "$SSD_BASE/$CLONE_NAME already exists; the clone's link needs that name on the SSD. Move it aside first." ;;
+    esac
+    _free=$(clone_fact "$SSD_FACTS" free)
+    if [ "${_free:-0}" -lt "${SRC_SIZE:-0}" ]; then
+      clone_refuse "Not enough free space for '$CLONE_NAME' ($(fmt_mb "$SRC_SIZE")) on SSD '$CLONE_SSD': $(fmt_mb "${_free:-0}") free. Nothing was copied."
+    fi
+
+    SSD_VOL="$SSD_BASE/volume"
+    PART="$SSD_VOL/.$CLONE_NAME.vera-partial"
+    MARKER="$SSD_VOL/.$CLONE_NAME$CLONE_MARKER_SUFFIX"
+    echo "Clone:           '$CLONE_NAME' ($(fmt_mb "$SRC_SIZE")) onto SSD '$CLONE_SSD'"
+    echo "Plan:"
+    echo "  copy     $VOLUME_PATH/$SRC_FILE -> $PART"
+    echo "  verify   sha256 of the whole file on both sides"
+    echo "  place    $SSD_VOL/$SRC_FILE, with the clone marker $MARKER"
+    echo "  then:    vera mount $CLONE_SSD (resets the copied pair state), then vera sync $CLONE_SSD"
+    echo "Note:            the copy shares the source's master key and password, so one captured key unlocks both; vera create --from makes a new key."
+    if [ "${DEBUG_LEVEL:-0}" -eq 2 ]; then
+      echo "Dry run: nothing was changed."
+      exit 0
+    fi
+
+    ssd_fail() {
+      trap - INT TERM HUP
+      [ -n "${1:-}" ] && error_msg "$1"
+      rm -f "$PART"
+      error_msg "The source was not changed."
+      exit 1
+    }
+    trap 'echo; ssd_fail "Interrupted."' INT TERM HUP
+    if [ ! -d "$SSD_VOL" ]; then
+      run_cmd_with_optional_sudo false mkdir -p "$SSD_VOL" || ssd_fail "Could not create '$SSD_VOL'."
+    fi
+    info_msg "Copying '$SRC_FILE' to SSD '$CLONE_SSD'..."
+    run_cmd_with_optional_sudo false cp "$VOLUME_PATH/$SRC_FILE" "$PART" || ssd_fail "The copy to '$PART' did not finish."
+    info_msg "Verifying the copy (sha256 on both sides)..."
+    _a=$(clone_sha256_local "$VOLUME_PATH/$SRC_FILE")
+    _b=$(clone_sha256_local "$PART")
+    if [ -z "$_a" ] || [ "$_a" != "$_b" ]; then
+      ssd_fail "The copy on SSD '$CLONE_SSD' does not match the source (sha256 '$_a' here, '$_b' there)."
+    fi
+    : > "$MARKER" || ssd_fail "Could not write the clone marker '$MARKER'."
+    if ! mv "$PART" "$SSD_VOL/$SRC_FILE"; then
+      rm -f "$MARKER"
+      ssd_fail "Could not put the copy in place at '$SSD_VOL/$SRC_FILE'."
+    fi
+    trap - INT TERM HUP
+    info_msg "Copied '$CLONE_NAME' to $SSD_VOL/$SRC_FILE, marked as a clone."
+    info_msg "Next: vera mount $CLONE_SSD (it resets the copied pair state), then vera sync $CLONE_SSD"
+    info_msg "The copy shares this container's master key and password."
+    exit 0
   fi
 
   CLONE_CANON=$(canonical_ssh_url "$CLONE_HOST")
@@ -969,6 +1066,11 @@ if [ "$VAULT_MODE" = true ] || [ "$UNMOUNT_AT_END" = true ]; then
     error_msg "Container '$CONTAINER_NAME' was created at '$CONTAINER_PATH', but the dismount failed: it is still mounted at '$MOUNT_POINT'. The container file is fine; dismount it with: vera unmount"
     exit 1
   fi
+  # A dry run printed every step and ran none: it must not claim success.
+  if [ "${DEBUG_LEVEL:-0}" -eq 2 ]; then
+    echo "Dry run: nothing was changed."
+    exit 0
+  fi
   info_msg "Container '$CONTAINER_NAME' created and unmounted successfully."
   exit 0
 fi
@@ -986,6 +1088,11 @@ if ! run_cmd_with_optional_sudo false ln -s "$TOP_DIR" "$LINK_PATH"; then
   create_fail "Could not create the link '$LINK_PATH'."
 fi
 trap - INT TERM HUP
+
+if [ "${DEBUG_LEVEL:-0}" -eq 2 ]; then
+  echo "Dry run: nothing was changed."
+  exit 0
+fi
 
 if [ "$FROM_GIVEN" = true ]; then
   info_msg "Container '$CONTAINER_NAME' created from '$FROM_SRC': mounted at '$MOUNT_POINT', linked at '$LINK_PATH'."

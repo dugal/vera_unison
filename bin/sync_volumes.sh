@@ -35,9 +35,12 @@
 #
 
 usage() {
-  echo "Usage: ${VERA_PROG:-$0} [-r <host>] [-a] [-d <dir>] [--plain-peer <name>] [--allow-unvaulted-peer] [--debug|--dry-run] [-S] [-q] [-i] [--addversionno] [-F <side>] [-h] [SSD_NAME]"
+  echo "Usage: ${VERA_PROG:-$0} [-r <host>] [-a] [-c <name>]... [-d <dir>] [--plain-peer <name>] [--allow-unvaulted-peer] [--debug|--dry-run] [-S] [-q] [-i] [--addversionno] [-F <side>] [-h] [SSD_NAME]"
   echo "  -r <host>   Remote mode (e.g., user@server)"
   echo "  -a          All containers in remote mode (skip local path filter)."
+  echo "  -c <name>   Sync only the named mounted container (repeatable); -d dirs"
+  echo "              are still added. A name that is not a container this run"
+  echo "              discovered is refused before anything is synced."
   echo "  -d <dir>    Additional local directory to sync (repeatable)"
   echo "  --plain-peer <name>, --plain-peer=<name>"
   echo "              Consent: <name>'s other side (remote host or SSD) is a plain"
@@ -72,6 +75,7 @@ usage() {
   echo "Examples:"
   echo "  ${VERA_PROG:-$0} mySSD              # sync mounted containers to /Volumes/mySSD"
   echo "  ${VERA_PROG:-$0} -r user@host       # sync mounted containers to a remote host"
+  echo "  ${VERA_PROG:-$0} -c notes mySSD     # sync only 'notes' with /Volumes/mySSD"
   echo "  ${VERA_PROG:-$0} -r user@host -d notes --allow-unvaulted-peer"
   echo "                                    # plain dir to a host with no state vault"
 }
@@ -606,7 +610,7 @@ remote_mounted_containers() {
   done <<< "$list_out"
 }
 
-VERSION="v3.4.0"
+VERSION="v3.5.0"
 
 # Per-repo outcome tracking.
 # Parallel arrays indexed by repo iteration order.
@@ -731,6 +735,7 @@ run_unison_for_repo() {
 }
 
 ADDITIONAL_DIRS=()
+SELECTED=()
 ALL_CONTAINERS=false
 REMOTE_MODE=false
 REMOTE_HOST=""
@@ -751,7 +756,7 @@ BASE_DIR=""
 # both accepted for an option that takes an argument. -X and -p were removed
 # in v3.0.0 and are refused naming their replacement, not silently unknown.
 # --addversionno is long-only; its v2.x short form was dropped.
-while getopts ":hr:ad:DESqiF:-:" opt; do
+while getopts ":hr:ac:d:DESqiF:-:" opt; do
   if [ "$opt" = "-" ]; then
     long="${OPTARG%%=*}"
     long_val=""
@@ -800,6 +805,7 @@ while getopts ":hr:ad:DESqiF:-:" opt; do
     h) usage; exit 0 ;;
     r) REMOTE_MODE=true; REMOTE_HOST="$OPTARG" ;;
     a) ALL_CONTAINERS=true ;;
+    c) SELECTED+=("$OPTARG") ;;
     d) ADDITIONAL_DIRS+=("$OPTARG") ;;
     D|E) refuse_removed_debug_flag "$opt" ;;
     S) SLOW_CHECK=true ;;
@@ -819,6 +825,14 @@ while getopts ":hr:ad:DESqiF:-:" opt; do
   esac
 done
 shift $((OPTIND - 1))
+
+# The state vault is never a repo: not by -c either.
+for _d in ${SELECTED+"${SELECTED[@]}"}; do
+  if is_vault_name "$_d"; then
+    error_msg "-c $_d: '$VAULT_NAME' is the state vault, which holds unison state and is never synced itself."
+    exit 1
+  fi
+done
 
 # The state vault is never a repo.
 for _d in ${ADDITIONAL_DIRS+"${ADDITIONAL_DIRS[@]}"}; do
@@ -847,6 +861,7 @@ if [ "$REMOTE_MODE" = true ] && [ $# -gt 0 ]; then
   error_msg "SSD_NAME applies only in SSD mode; remote mode (-r $REMOTE_HOST) takes no positional argument (got: $*)."
   exit 1
 fi
+refuse_late_options "the SSD name" 1 "$@"
 
 if [ "$INTERACTIVE_MODE" = true ] && [ "$QUIET_MODE" = true ]; then
   error_msg "Cannot use -i (interactive) with -q (quiet)."
@@ -985,6 +1000,30 @@ while IFS= read -r line; do
     fi
   fi
 done < <(veracrypt --text --list 2>/dev/null)
+
+# -c: narrow the run to the named containers, refusing (before any peer
+# probe or sync) a name this run did not discover.
+if [ ${#SELECTED[@]} -gt 0 ]; then
+  _missing=""
+  for _n in "${SELECTED[@]}"; do
+    word_in "$_n" ${VC_CONTAINERS+"${VC_CONTAINERS[@]}"} || _missing="$_missing $_n"
+  done
+  if [ -n "$_missing" ]; then
+    if [ "$REMOTE_MODE" = true ] && [ "$ALL_CONTAINERS" != true ]; then
+      error_msg "-c: not a mounted container in this run:${_missing} (not mounted here, or its container file is outside the paths remote mode keeps without -a). Nothing was synced."
+    elif [ "$REMOTE_MODE" = true ]; then
+      error_msg "-c: not a mounted container in this run:${_missing}. Nothing was synced."
+    else
+      error_msg "-c: not a container mounted from '$BASE_DIR':${_missing} (vera mount -c <name> $SSD_NAME mounts one). Nothing was synced."
+    fi
+    exit 1
+  fi
+  _sel=()
+  for _c in ${VC_CONTAINERS+"${VC_CONTAINERS[@]}"}; do
+    word_in "$_c" "${SELECTED[@]}" && _sel+=("$_c")
+  done
+  VC_CONTAINERS=("${_sel[@]}")
+fi
 
 # Print discovered volumes
 if [ ${#VC_CONTAINERS[@]} -gt 0 ]; then

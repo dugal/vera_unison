@@ -909,6 +909,69 @@ is_vault_name() {
   [ "$1" = "$VAULT_NAME" ]
 }
 
+# Options are read up to the first operand (POSIX getopts); anything after
+# it used to be dropped without a word, so `vera unmount mySSD -c alpha`
+# dismounted everything and ejected. Refuse instead, before anything happens.
+# Call after the getopts shift with the operands, e.g.
+#   refuse_late_options "the SSD name" 1 "$@"
+# <max> is how many operands the subcommand takes (0: any number).
+refuse_late_options() {
+  local what="$1" max="$2" prog="${VERA_PROG:-$0}" a
+  shift 2
+  [ $# -gt 0 ] || return 0
+  for a in "${@:2}"; do
+    case "$a" in
+      -?*)
+        error_msg "'$a' comes after $what ('$1') and would not be read. Options go before it: $prog [options] $1"
+        exit 1 ;;
+    esac
+  done
+  if [ "$max" -gt 0 ] && [ $# -gt "$max" ]; then
+    error_msg "unexpected argument(s) after $what ('$1'): ${*:$((max + 1))}"
+    exit 1
+  fi
+}
+
+# Container selection (-c <name> on mount, unmount and sync).
+#
+# 0 when <word> is one of the remaining arguments.
+word_in() {
+  local w="$1" x
+  shift
+  for x in "$@"; do
+    [ "$x" = "$w" ] && return 0
+  done
+  return 1
+}
+
+# 0 when <volume_dir> holds a container file named <name>: the bare name or
+# <name>.<ext> with a single extension, the same match vera mount uses.
+container_file_exists() {
+  local v="$1" n="$2" c e
+  for c in "$v/$n" "$v/$n".*; do
+    [ -f "$c" ] || continue
+    e=${c#"$v/$n"}; e=${e#.}
+    case "$e" in *.*) continue ;; esac
+    return 0
+  done
+  return 1
+}
+
+# Refuse (exit 1) when any selected name has no container file in
+# <volume_dir>, naming every one, before anything is mounted or dismounted.
+# Args: <volume_dir> <name>...
+require_selected_containers() {
+  local v="$1" n missing=""
+  shift
+  for n in "$@"; do
+    container_file_exists "$v" "$n" || missing="$missing $n"
+  done
+  if [ -n "$missing" ]; then
+    error_msg "-c: no container named${missing} in '$v'. Nothing was done."
+    exit 1
+  fi
+}
+
 vault_state_dir() {
   container_state_dir "$VAULT_NAME" "${1:-$HOME}"
 }
@@ -1026,13 +1089,33 @@ symlink_into_mount() {
   return 1
 }
 
+# A link target written in any equivalent spelling, normalized lexically:
+# a relative target is joined to <base> (the directory holding the link),
+# and '//', '/./', a trailing '/.' and trailing slashes are collapsed.
+# Never resolved on disk (no realpath, no cd -P): a link to a dismounted
+# container dangles, and must still compare equal. '..' is left as written.
+# Args: base target. Prints the normalized target.
+norm_link_target() {
+  # Patterns and replacement in variables: bash 3.2 keeps a backslash
+  # escape in a literal replacement, so "${t//\/\//\/}" would leave '\/'.
+  local t="$2" sl="/" dsl="//" dot="/./"
+  case "$t" in /*) ;; *) t="$1/$t" ;; esac
+  while :; do case "$t" in *//*) t="${t//$dsl/$sl}" ;; *) break ;; esac; done
+  while :; do case "$t" in */./*) t="${t//$dot/$sl}" ;; *) break ;; esac; done
+  case "$t" in */.) t="${t%/.}" ;; esac
+  while :; do case "$t" in ?*/) t="${t%/}" ;; *) break ;; esac; done
+  printf '%s\n' "$t"
+}
+
 # Classify the home link <base>/<name> for container <name>, printing exactly
 # one state (docs/spec.md "The home link"):
 #   free          no entry at all (a dangling link is not free)
-#   ours          a symlink whose literal readlink target is
-#                 <base>/mount/<name>/<name>, the form vera create and vera
-#                 mount write. Compared as a string, never after realpath, so
-#                 callers pass the same <base> they write links under.
+#   ours          a symlink whose target is <base>/mount/<name>/<name>, the
+#                 form vera create and vera mount write, in any spelling
+#                 norm_link_target equates (relative to <base>, trailing
+#                 slash, '//' or '/./'). Compared lexically, never after
+#                 realpath, so a dangling link to a dismounted container is
+#                 still ours; callers pass the same <base> they write under.
 #   foreign-link  a symlink with any other target, dangling or not
 #   occupied      a directory, regular file or any other entry
 # Read-only. Always returns 0; the state is the output. Args: base name
@@ -1040,7 +1123,7 @@ home_link_state() {
   local base="$1" name="$2" path target
   path="$base/$name"
   if [ -L "$path" ]; then
-    target=$(readlink "$path")
+    target=$(norm_link_target "$base" "$(readlink "$path")")
     if [ "$target" = "$base/mount/$name/$name" ]; then
       echo ours
     else
@@ -1490,6 +1573,7 @@ vera_orphans() {
     e="$base/$n"
     [ -L "$e" ] || continue
     t=$(readlink "$e") || continue
+    t=$(norm_link_target "$base" "$t")
     case "$t" in
       "$base/mount/$n/$n"|"$base_real/mount/$n/$n") ;;
       *) continue ;;

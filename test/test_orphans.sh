@@ -202,6 +202,18 @@ orphans >/dev/null
 [ "$(cd "$H" && find . -print | LC_ALL=C sort)" = "$before" ] && pass "nothing changed" \
   || fail "vera_orphans changed the tree"
 
+#############################################################################
+echo "9. a leftover link written relative or with a trailing slash is still a mount link"
+build_fixture; vault_mounted
+mkdir -p "$H/mount/relgone"
+ln -s "mount/relgone/relgone/" "$H/relgone"
+ln -s "mount/elsewhere-rel" "$H/relmine"
+out=$(orphans)
+has "$out" dangling-symlink relgone "$H/relgone" && pass "relative trailing-slash leftover link reported" \
+  || fail "relative leftover link not reported: $out"
+grep -qF "$H/relmine" <<< "$out" && fail "relative user link reported: $out" \
+  || pass "relative link elsewhere not reported"
+
 if [ "$FAILED" -ne 0 ]; then
   echo "test_orphans: FAILED"
   exit 1

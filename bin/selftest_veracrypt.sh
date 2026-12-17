@@ -74,7 +74,7 @@ source_library() {
 # Source libraries here
 source_library "common.sh" || exit 1
 
-VERSION="v3.4.0"
+VERSION="v3.5.0"
 
 usage() {
   cat <<EOF
